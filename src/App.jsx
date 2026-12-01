@@ -60,6 +60,7 @@ const getStockBrandMark = (symbol) => {
 };
 
 const INITIAL_CASH = 100000;
+const GUEST_USER = 'Guest Trader';
 const roundCurrency = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 const getPnlTone = (value) => value > 0 ? 'positive' : value < 0 ? 'negative' : 'neutral';
 const getPnlValueClass = (value) => value > 0 ? 'profit-value' : value < 0 ? 'loss-value' : 'neutral-value';
@@ -318,9 +319,8 @@ export default function TradeNexusIndia() {
     },
   ];
 
-  const [user, setUser] = useState(() =>
-    localStorage.getItem('tradeNexusUser')
-  );
+  const [user, setUser] = useState(null);
+  const [authReady, setAuthReady] = useState(false);
   const [apkModalOpen, setApkModalOpen] = useState(false);
   const [apkPromptHidden, setApkPromptHidden] = useState(
     () =>
@@ -330,6 +330,9 @@ export default function TradeNexusIndia() {
   const [loginMethod, setLoginMethod] = useState('email');
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [authAction, setAuthAction] = useState('login');
+  const [authError, setAuthError] = useState(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [stocks, setStocks] = useState(initialStocks);
   const [watchlist, setWatchlist] = useState(initialStocks);
   const [watchlistReadyFor, setWatchlistReadyFor] = useState(null);
@@ -406,6 +409,44 @@ export default function TradeNexusIndia() {
   const pnlFollowLatestRef = useRef(true);
 
   useEffect(() => {
+    let cancelled = false;
+    const restoreSession = async () => {
+      const savedUser = localStorage.getItem('tradeNexusUser');
+      if (savedUser === GUEST_USER) {
+        setUser(GUEST_USER);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const response = await fetch('/api/auth');
+        const result = await readJsonResponse(response, 'Session restore');
+        if (!response.ok) {
+          throw new Error(result.error || 'Could not restore your sign-in session.');
+        }
+
+        const account = result.account;
+        if (account && typeof account.identifier === 'string') {
+          localStorage.setItem('tradeNexusUser', account.identifier);
+          if (!cancelled) setUser(account.identifier);
+        } else {
+          localStorage.removeItem('tradeNexusUser');
+        }
+      } catch (error) {
+        localStorage.removeItem('tradeNexusUser');
+        if (!cancelled) setAuthError(error.message || 'Could not restore your sign-in session.');
+      } finally {
+        if (!cancelled) setAuthReady(true);
+      }
+    };
+
+    restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     const isAndroidApp = navigator.userAgent.includes('AndroidApp');
     document.body.classList.toggle('android-app', isAndroidApp);
 
@@ -474,6 +515,15 @@ export default function TradeNexusIndia() {
         setPendingOrders(Array.isArray(storedPendingOrders) ? storedPendingOrders : []);
         const localDeposits = readLocalDeposits(user);
         setCash(INITIAL_CASH + localDeposits);
+        if (user === GUEST_USER) {
+          const portfolio = restorePortfolio(readLocalTrades(user));
+          setCash(portfolio.cash + localDeposits);
+          setHoldings(portfolio.holdings);
+          setOrders(portfolio.orders);
+          setLocalTradeStorage(true);
+          setPortfolioReadyFor(user);
+          return;
+        }
         const response = await fetch(
           `/api/trades?userId=${encodeURIComponent(user)}`,
           { signal: controller.signal }
@@ -1214,18 +1264,65 @@ export default function TradeNexusIndia() {
     );
   };
 
-  const handleLogin = (event) => {
+  const handleLogin = async (event) => {
     event.preventDefault();
-    const signedInUser = loginIdentifier.trim();
-    localStorage.setItem('tradeNexusUser', signedInUser);
-    setUser(signedInUser);
-    navigate('/dashboard');
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      const response = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: authAction,
+          identifier: loginIdentifier.trim(),
+          password: loginPassword,
+        }),
+      });
+      const result = await readJsonResponse(response, authAction === 'register' ? 'Account creation' : 'Sign in');
+      if (!response.ok) {
+        throw new Error(result.error || 'Could not sign in.');
+      }
+      if (!result.account || typeof result.account.identifier !== 'string') {
+        throw new Error('Sign in returned an invalid account.');
+      }
+
+      localStorage.setItem('tradeNexusUser', result.account.identifier);
+      setUser(result.account.identifier);
+      setLoginPassword('');
+      navigate('/dashboard');
+    } catch (error) {
+      setAuthError(error.message || 'Could not sign in.');
+    } finally {
+      setAuthSubmitting(false);
+    }
   };
 
   const handleGuestDemo = () => {
-    localStorage.setItem('tradeNexusUser', 'Guest Trader');
-    setUser('Guest Trader');
+    setAuthError(null);
+    localStorage.setItem('tradeNexusUser', GUEST_USER);
+    setUser(GUEST_USER);
     navigate('/dashboard');
+  };
+
+  const handleLogout = async () => {
+    if (user !== GUEST_USER) {
+      try {
+        const response = await fetch('/api/auth', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'logout' }),
+        });
+        const result = await readJsonResponse(response, 'Sign out');
+        if (!response.ok) {
+          throw new Error(result.error || 'Could not sign out.');
+        }
+      } catch (error) {
+        setAuthError(error.message || 'Could not sign out.');
+      }
+    }
+
+    localStorage.removeItem('tradeNexusUser');
+    setUser(null);
   };
 
   const toggleWatchlist = (entry) => {
@@ -1399,19 +1496,26 @@ export default function TradeNexusIndia() {
     setTradeSubmitting(true);
     setTradeError(null);
     try {
-      const response = await fetch('/api/trade', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          userId: user,
-          stockName: stock.symbol,
-          type: side,
-          quantity: qty,
-          price: executionPrice,
-        }),
-      });
-      let result = await readJsonResponse(response, 'Trade save');
-      if (isTradeStorageUnconfigured(response, result)) {
+      let response;
+      let result;
+      if (user !== GUEST_USER) {
+        response = await fetch('/api/trade', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            stockName: stock.symbol,
+            type: side,
+            quantity: qty,
+            price: executionPrice,
+          }),
+        });
+        result = await readJsonResponse(response, 'Trade save');
+      }
+
+      if (
+        user === GUEST_USER ||
+        isTradeStorageUnconfigured(response, result)
+      ) {
         const localTrades = readLocalTrades(user);
         result = {
           id: `local-${Date.now()}`,
@@ -1432,6 +1536,11 @@ export default function TradeNexusIndia() {
         );
         setLocalTradeStorage(true);
       } else if (!response.ok) {
+        if (response.status === 401 && result.code === 'AUTH_REQUIRED') {
+          localStorage.removeItem('tradeNexusUser');
+          setAuthError('Your sign-in session has expired. Please sign in again.');
+          setUser(null);
+        }
         throw new Error(result.error || 'Could not save this trade.');
       } else {
         setLocalTradeStorage(false);
@@ -1586,6 +1695,10 @@ export default function TradeNexusIndia() {
     });
   }, [stocks, pendingOrders, user]);
 
+  if (!authReady) {
+    return <div className="app-container login-container" role="status">Restoring your session…</div>;
+  }
+
   if (!user) {
     return (
       <div className="app-container login-container">
@@ -1656,8 +1769,10 @@ export default function TradeNexusIndia() {
           </header>
 
           <div className="login-intro">
-            <h2>Welcome back</h2>
-            <p>Sign in to follow the market and manage your portfolio.</p>
+            <h2>{authAction === 'register' ? 'Create your account' : 'Welcome back'}</h2>
+            <p>{authAction === 'register'
+              ? 'Create an account to save your virtual portfolio across devices.'
+              : 'Sign in to follow the market and manage your portfolio.'}</p>
           </div>
 
           <button
@@ -1721,22 +1836,41 @@ export default function TradeNexusIndia() {
               id="login-password"
               type="password"
               autoComplete="current-password"
-              placeholder="Enter your password"
+              minLength={authAction === 'register' ? 10 : undefined}
+              placeholder={authAction === 'register' ? 'At least 10 characters' : 'Enter your password'}
               value={loginPassword}
               onChange={(event) => setLoginPassword(event.target.value)}
               required
             />
 
+            {authError && <p className="login-error" role="alert">{authError}</p>}
+
             <button
               className="login-submit"
               type="submit"
-              disabled={!loginIdentifier.trim() || !loginPassword.trim()}
+              disabled={authSubmitting || !loginIdentifier.trim() || !loginPassword.trim()}
             >
-              Sign in
+              {authSubmitting
+                ? (authAction === 'register' ? 'Creating account…' : 'Signing in…')
+                : (authAction === 'register' ? 'Create account' : 'Sign in')}
             </button>
           </form>
 
-          <p className="login-demo-note">Demo app: any valid email or mobile number and password will continue.</p>
+          <button
+            type="button"
+            className="login-mode-toggle"
+            onClick={() => {
+              setAuthAction((action) => action === 'login' ? 'register' : 'login');
+              setAuthError(null);
+            }}
+          >
+            {authAction === 'register'
+              ? 'Already have an account? Sign in'
+              : 'New here? Create an account'}
+          </button>
+          <p className="login-demo-note">
+            Guest demo trades stay on this device. Sign in to save your portfolio to your account.
+          </p>
         </section>
         <aside className="login-feature-preview" aria-label="TradeNexus feature preview">
           <p className="eyebrow">PRACTICE WITH CONFIDENCE</p>
@@ -1866,10 +2000,7 @@ export default function TradeNexusIndia() {
             )}
             <button
               className="logout-button"
-              onClick={() => {
-                localStorage.removeItem('tradeNexusUser');
-                setUser(null);
-              }}
+              onClick={handleLogout}
             >
               Logout
             </button>

@@ -526,6 +526,29 @@ button:not(:disabled):active {
   text-align: center;
 }
 
+.login-error {
+  margin: 0;
+  color: #fb8e78;
+  font-size: 0.8rem;
+  line-height: 1.45;
+}
+
+.login-mode-toggle {
+  display: block;
+  margin: 14px auto 0;
+  padding: 4px 8px;
+  border: 0;
+  background: transparent;
+  color: #e8c77d;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.login-mode-toggle:hover {
+  color: #ffe6a4;
+  text-decoration: underline;
+}
+
 .dashboard {
   width: min(1180px, 100%);
   margin: 0 auto;
