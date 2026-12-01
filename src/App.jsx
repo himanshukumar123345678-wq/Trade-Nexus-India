@@ -1,7 +1,78 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { NavLink, Navigate, useLocation, useNavigate } from 'react-router-dom';
+import DashboardPage from './pages/DashboardPage';
+import TradingPage from './pages/TradingPage';
+import PortfolioPage from './pages/PortfolioPage';
+import WatchlistPage from './pages/WatchlistPage';
+import OrdersPage from './pages/OrdersPage';
+import AnalyticsPage from './pages/AnalyticsPage';
+import SettingsPage from './pages/SettingsPage';
 
-const INITIAL_CASH = 30000;
+const APP_PAGES = [
+  { path: '/dashboard', id: 'dashboard', label: 'Dashboard', icon: '⌂' },
+  { path: '/trading', id: 'trading', label: 'Trading', icon: '↗' },
+  { path: '/portfolio', id: 'portfolio', label: 'Portfolio', icon: '▦' },
+  { path: '/watchlist', id: 'watchlist', label: 'Watchlist', icon: '★' },
+  { path: '/orders', id: 'orders', label: 'Orders', icon: '≡' },
+  { path: '/analytics', id: 'analytics', label: 'Analytics', icon: '◔' },
+  { path: '/settings', id: 'settings', label: 'Settings', icon: '⚙' },
+];
+
+const STOCK_BRAND_MARKS = {
+  RELIANCE: { mark: 'R', tone: 'reliance' },
+  TCS: { mark: 'TCS', tone: 'tcs' },
+  INFY: { mark: 'i', tone: 'infosys' },
+  HDFCBANK: { mark: 'H', tone: 'hdfc' },
+  ICICIBANK: { mark: 'i', tone: 'icici' },
+  SBIN: { mark: 'SBI', tone: 'sbi' },
+};
+
+const GENERIC_BRAND_TONES = [
+  'teal',
+  'emerald',
+  'cyan',
+  'indigo',
+  'purple',
+  'rose',
+  'orange',
+  'lime',
+  'sky',
+  'fuchsia',
+  'amber',
+  'pink',
+];
+
+const getStockBrandMark = (symbol) => {
+  const ticker = symbol.replace(/\.(NS|BO)$/i, '').toUpperCase();
+  const knownBrand = STOCK_BRAND_MARKS[ticker];
+  if (knownBrand) return knownBrand;
+
+  const toneIndex = Array.from(ticker).reduce(
+    (hash, character) => (hash * 31 + character.charCodeAt(0)) >>> 0,
+    0
+  ) % GENERIC_BRAND_TONES.length;
+
+  return {
+    mark: ticker.slice(0, 3),
+    tone: `generic-${GENERIC_BRAND_TONES[toneIndex]}`,
+  };
+};
+
+const INITIAL_CASH = 100000;
+const roundCurrency = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+const getPnlTone = (value) => value > 0 ? 'positive' : value < 0 ? 'negative' : 'neutral';
+const getPnlValueClass = (value) => value > 0 ? 'profit-value' : value < 0 ? 'loss-value' : 'neutral-value';
+
+const calculateTradeCharges = (side, total) => {
+  const brokerage = roundCurrency(Math.min(20, total * 0.0003));
+  const stt = roundCurrency(total * 0.001);
+  const gst = roundCurrency(brokerage * 0.18);
+  const stampDuty = side === 'BUY' ? roundCurrency(total * 0.00015) : 0;
+  const totalCharges = roundCurrency(brokerage + stt + gst + stampDuty);
+
+  return { brokerage, stt, gst, stampDuty, totalCharges };
+};
 const PNL_CHART_RANGES = {
   '1H': 60 * 60 * 1000,
   '1D': 24 * 60 * 60 * 1000,
@@ -48,7 +119,27 @@ const createDemoMarketHistory = (stock, count = 21) => {
 
 const getLocalTradesKey = (user) => `tradeNexusTrades:${user}`;
 const getLocalDepositsKey = (user) => `tradeNexusDeposits:${user}`;
+const getLocalPendingOrdersKey = (user) => `tradeNexusPendingOrders:${user}`;
+const getLocalPortfolioKey = (user) => `tradeNexusPortfolio:v1:${user}`;
+const getLocalWatchlistKey = (user) => `tradeNexusWatchlist:v1:${user}`;
 const APK_PROMPT_HIDDEN_KEY = 'tradeNexusApkPromptHidden';
+const normalizeWatchlistSymbol = (symbol) =>
+  symbol.toUpperCase().replace(/\.(NS|BO)$/i, '');
+
+const getMarketStatus = (date = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  const minuteOfDay = Number(values.hour) * 60 + Number(values.minute);
+  const isWeekday = !['Sat', 'Sun'].includes(values.weekday);
+
+  return isWeekday && minuteOfDay >= 555 && minuteOfDay < 930 ? 'Open' : 'Closed';
+};
 
 const readLocalDeposits = (user) => {
   const storedDeposits = localStorage.getItem(getLocalDepositsKey(user));
@@ -105,10 +196,14 @@ const restorePortfolio = (trades) => {
     const total = quantity * price;
     const side = trade.transaction_type;
     const symbol = trade.stock_name;
+    const charges =
+      trade.charges && Number.isFinite(Number(trade.charges))
+        ? Number(trade.charges)
+        : calculateTradeCharges(side, total).totalCharges;
     let pnl = 0;
 
     if (side === 'BUY') {
-      cash -= total;
+      cash -= total + charges;
       const existing = holdings[symbol];
       const newQuantity = (existing?.qty || 0) + quantity;
       holdings[symbol] = {
@@ -121,7 +216,7 @@ const restorePortfolio = (trades) => {
       const holding = holdings[symbol];
       if (holding && holding.qty >= quantity) {
         pnl = (price - holding.avgPrice) * quantity;
-        cash += total;
+        cash += total - charges;
         const remainingQuantity = holding.qty - quantity;
         if (remainingQuantity === 0) {
           delete holdings[symbol];
@@ -187,6 +282,9 @@ const calculateRsi = (prices, period) => {
 };
 
 export default function TradeNexusIndia() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const activePage = location.pathname.replace(/^\/+|\/+$/g, '') || 'dashboard';
   const initialStocks = [
     {
       symbol: 'RELIANCE',
@@ -233,6 +331,11 @@ export default function TradeNexusIndia() {
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [stocks, setStocks] = useState(initialStocks);
+  const [watchlist, setWatchlist] = useState(initialStocks);
+  const [watchlistReadyFor, setWatchlistReadyFor] = useState(null);
+  const [portfolioReadyFor, setPortfolioReadyFor] = useState(null);
+  const [marketStatus, setMarketStatus] = useState(() => getMarketStatus());
+  const [watchlistMessage, setWatchlistMessage] = useState('');
   const [marketHistory, setMarketHistory] = useState({});
   const [showMarketPoints, setShowMarketPoints] = useState({});
   const [marketChartWidths, setMarketChartWidths] = useState({});
@@ -258,12 +361,30 @@ export default function TradeNexusIndia() {
   const [cash, setCash] = useState(INITIAL_CASH);
   const [holdings, setHoldings] = useState({});
   const [orders, setOrders] = useState([]);
+  const [pendingOrders, setPendingOrders] = useState([]);
   const [ordersError, setOrdersError] = useState(null);
   const [localTradeStorage, setLocalTradeStorage] = useState(false);
   const [quantities, setQuantities] = useState({});
   const [modal, setModal] = useState(null);
   const [tradeError, setTradeError] = useState(null);
   const [tradeSubmitting, setTradeSubmitting] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+
+  const getAvailableSellQuantity = (symbol, excludedPendingOrderId = null) => {
+    const heldQuantity = holdings[symbol]?.qty ?? 0;
+    const reservedQuantity = pendingOrders.reduce((total, order) => {
+      if (
+        order.side !== 'SELL' ||
+        order.stock.symbol !== symbol ||
+        order.id === excludedPendingOrderId
+      ) {
+        return total;
+      }
+      return total + order.qty;
+    }, 0);
+    return Math.max(0, heldQuantity - reservedQuantity);
+  };
+  const [orderFilter, setOrderFilter] = useState('ALL');
   const [depositOpen, setDepositOpen] = useState(false);
   const [depositAmount, setDepositAmount] = useState('');
   const [depositError, setDepositError] = useState(null);
@@ -314,15 +435,45 @@ export default function TradeNexusIndia() {
   useEffect(() => {
     if (!user) {
       setOrders([]);
+      setPendingOrders([]);
       setOrdersError(null);
+      setPortfolioReadyFor(null);
       return undefined;
     }
 
+    setPortfolioReadyFor(null);
     const controller = new AbortController();
-    const loadOrders = async () => {
+    const loadPortfolio = async () => {
       setOrdersError(null);
       try {
-        setCash(INITIAL_CASH + readLocalDeposits(user));
+        const savedPortfolio = localStorage.getItem(getLocalPortfolioKey(user));
+        if (savedPortfolio !== null) {
+          const snapshot = JSON.parse(savedPortfolio);
+          if (
+            snapshot?.version !== 1 ||
+            !Number.isFinite(snapshot.cash) ||
+            !snapshot.holdings ||
+            typeof snapshot.holdings !== 'object' ||
+            !Array.isArray(snapshot.orders) ||
+            !Array.isArray(snapshot.pendingOrders)
+          ) {
+            throw new Error('Saved portfolio data is invalid. Reset your virtual portfolio to continue.');
+          }
+          setCash(snapshot.cash);
+          setHoldings(snapshot.holdings);
+          setOrders(snapshot.orders);
+          setPendingOrders(snapshot.pendingOrders);
+          setLocalTradeStorage(true);
+          setPortfolioReadyFor(user);
+          return;
+        }
+
+        const storedPendingOrders = JSON.parse(
+          localStorage.getItem(getLocalPendingOrdersKey(user)) || '[]'
+        );
+        setPendingOrders(Array.isArray(storedPendingOrders) ? storedPendingOrders : []);
+        const localDeposits = readLocalDeposits(user);
+        setCash(INITIAL_CASH + localDeposits);
         const response = await fetch(
           `/api/trades?userId=${encodeURIComponent(user)}`,
           { signal: controller.signal }
@@ -337,17 +488,17 @@ export default function TradeNexusIndia() {
           setLocalTradeStorage(false);
         }
 
-        const portfolio = restorePortfolio(result);
+        const trades = Array.isArray(result) ? result : result.trades;
+        if (!Array.isArray(trades)) {
+          throw new Error('Trade history returned an invalid portfolio.');
+        }
+        const portfolio = restorePortfolio(trades);
         const loadedOrders = portfolio.orders;
-        setCash(portfolio.cash + readLocalDeposits(user));
+        const serverCash = !Array.isArray(result) ? Number(result.cash) : NaN;
+        setCash((Number.isFinite(serverCash) ? serverCash : portfolio.cash) + localDeposits);
         setHoldings(portfolio.holdings);
-        setOrders((currentOrders) => {
-          const loadedIds = new Set(loadedOrders.map((order) => String(order.id)));
-          const recentOrders = currentOrders.filter(
-            (order) => !loadedIds.has(String(order.id))
-          );
-          return [...recentOrders, ...loadedOrders];
-        });
+        setOrders(loadedOrders);
+        setPortfolioReadyFor(user);
       } catch (error) {
         if (error.name !== 'AbortError') {
           setOrdersError(error.message || 'Could not load your trades.');
@@ -355,9 +506,98 @@ export default function TradeNexusIndia() {
       }
     };
 
-    loadOrders();
+    loadPortfolio();
     return () => controller.abort();
   }, [user]);
+
+  useEffect(() => {
+    if (!user || portfolioReadyFor !== user) return;
+    try {
+      localStorage.setItem(
+        getLocalPortfolioKey(user),
+        JSON.stringify({
+          version: 1,
+          cash,
+          holdings,
+          orders,
+          pendingOrders,
+          savedAt: new Date().toISOString(),
+        })
+      );
+      localStorage.setItem(getLocalPendingOrdersKey(user), JSON.stringify(pendingOrders));
+    } catch (error) {
+      setOrdersError(error.message || 'Could not save your portfolio in this browser.');
+    }
+  }, [user, portfolioReadyFor, cash, holdings, orders, pendingOrders]);
+
+  useEffect(() => {
+    if (!user) {
+      setWatchlistReadyFor(null);
+      return;
+    }
+
+    try {
+      const savedWatchlist = localStorage.getItem(getLocalWatchlistKey(user));
+      const parsed = savedWatchlist === null
+        ? initialStocks
+        : JSON.parse(savedWatchlist);
+      if (!Array.isArray(parsed)) {
+        throw new Error('Saved watchlist data is invalid.');
+      }
+      const entries = parsed
+        .map((item) => {
+          if (typeof item === 'string') {
+            return initialStocks.find((stock) => stock.symbol === item);
+          }
+          if (
+            item &&
+            typeof item.symbol === 'string' &&
+            typeof item.company === 'string'
+          ) {
+            const price = Number(item.price);
+            return {
+              ...item,
+              price: Number.isFinite(price) && price > 0 ? price : null,
+            };
+          }
+          return null;
+        })
+        .filter(Boolean);
+      setWatchlist(entries);
+      setStocks((currentStocks) => {
+        const nextStocks = [...currentStocks];
+        entries.forEach((entry) => {
+          if (
+            Number.isFinite(entry.price) &&
+            entry.price > 0 &&
+            !nextStocks.some((stock) => stock.symbol === entry.symbol)
+          ) {
+            nextStocks.push(entry);
+          }
+        });
+        return nextStocks;
+      });
+      setWatchlistReadyFor(user);
+    } catch (error) {
+      setWatchlistMessage(error.message || 'Could not load your watchlist.');
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || watchlistReadyFor !== user) return;
+    try {
+      localStorage.setItem(getLocalWatchlistKey(user), JSON.stringify(watchlist));
+    } catch (error) {
+      setWatchlistMessage(error.message || 'Could not save your watchlist in this browser.');
+    }
+  }, [user, watchlistReadyFor, watchlist]);
+
+  useEffect(() => {
+    const updateStatus = () => setMarketStatus(getMarketStatus());
+    updateStatus();
+    const timer = window.setInterval(updateStatus, 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -721,19 +961,29 @@ export default function TradeNexusIndia() {
     return () => controller.abort();
   }, [selectedShare]);
 
+  const watchlistSymbols = useMemo(
+    () => new Set(watchlist.map((stock) => normalizeWatchlistSymbol(stock.symbol))),
+    [watchlist]
+  );
+  const isWatchlisted = (symbol) =>
+    watchlistSymbols.has(normalizeWatchlistSymbol(symbol));
+  const watchlistStocks = useMemo(
+    () => stocks.filter((stock) => watchlistSymbols.has(normalizeWatchlistSymbol(stock.symbol))),
+    [stocks, watchlistSymbols]
+  );
   const filteredStocks = useMemo(() => {
     const searchTerm = normalizedSearch.toLowerCase();
+    const browseStocks = activePage === 'watchlist' ? watchlistStocks : stocks;
     if (!searchTerm) {
-      return stocks;
+      return browseStocks;
     }
 
-    return stocks.filter(
+    return browseStocks.filter(
       (stock) =>
         stock.symbol.toLowerCase().includes(searchTerm) ||
         stock.company.toLowerCase().includes(searchTerm)
     );
-  }, [normalizedSearch, stocks]);
-
+  }, [activePage, normalizedSearch, stocks, watchlistStocks]);
   const unrealizedPnL = Object.entries(holdings).reduce((total, [symbol, h]) => {
     const currentPrice = stocks.find((s) => s.symbol === symbol)?.price ?? marketPrices[symbol];
     if (!Number.isFinite(currentPrice)) return total;
@@ -743,6 +993,60 @@ export default function TradeNexusIndia() {
 
   const realizedPnL = orders.reduce((sum, o) => sum + (o.pnl || 0), 0);
   const totalPnL = realizedPnL + unrealizedPnL;
+  const portfolioPositions = Object.entries(holdings).map(([symbol, holding]) => {
+    const currentPrice =
+      stocks.find((stock) => stock.symbol === symbol)?.price ??
+      marketPrices[symbol] ??
+      holding.avgPrice;
+    const invested = holding.qty * holding.avgPrice;
+    const currentValue = holding.qty * currentPrice;
+    return {
+      symbol,
+      invested,
+      currentValue,
+      pnl: currentValue - invested,
+    };
+  });
+  const totalInvested = portfolioPositions.reduce((sum, position) => sum + position.invested, 0);
+  const currentPortfolioValue = portfolioPositions.reduce(
+    (sum, position) => sum + position.currentValue,
+    0
+  );
+  const portfolioPnl = currentPortfolioValue - totalInvested;
+  const portfolioPnlTone = getPnlTone(portfolioPnl);
+  const portfolioPnlPercent = totalInvested > 0
+    ? (portfolioPnl / totalInvested) * 100
+    : 0;
+  const closedSellOrders = orders.filter((order) => order.side === 'SELL');
+  const winningSellOrders = closedSellOrders.filter((order) => (order.pnl || 0) > 0);
+  const winRate = closedSellOrders.length > 0
+    ? (winningSellOrders.length / closedSellOrders.length) * 100
+    : 0;
+
+  let allocationStart = 0;
+  const allocationSegments = portfolioPositions
+    .filter((position) => position.currentValue > 0)
+    .map((position, index) => {
+      const share = currentPortfolioValue > 0
+        ? (position.currentValue / currentPortfolioValue) * 100
+        : 0;
+      const segment = {
+        ...position,
+        share,
+        start: allocationStart,
+        end: allocationStart + share,
+        color: ['#e5a93c', '#38bdf8', '#fb923c', '#a78bfa', '#34d399', '#f472b6'][index % 6],
+      };
+      allocationStart += share;
+      return segment;
+    });
+  const allocationGradient = allocationSegments.length > 0
+    ? allocationSegments
+      .map((segment) => `${segment.color} ${segment.start}% ${segment.end}%`)
+      .join(', ')
+    : '#26313f 0 100%';
+  const visibleOrders = orderFilter === 'PENDING' ? [] : orders;
+  const showPendingOrders = orderFilter !== 'COMPLETED';
 
   useEffect(() => {
     setPnlHistory((previous) => {
@@ -915,6 +1219,96 @@ export default function TradeNexusIndia() {
     const signedInUser = loginIdentifier.trim();
     localStorage.setItem('tradeNexusUser', signedInUser);
     setUser(signedInUser);
+    navigate('/dashboard');
+  };
+
+  const handleGuestDemo = () => {
+    localStorage.setItem('tradeNexusUser', 'Guest Trader');
+    setUser('Guest Trader');
+    navigate('/dashboard');
+  };
+
+  const toggleWatchlist = (entry) => {
+    const savedEntry = watchlist.find(
+      (stock) =>
+        normalizeWatchlistSymbol(stock.symbol) ===
+        normalizeWatchlistSymbol(entry.symbol)
+    );
+    const alreadyAdded = Boolean(savedEntry);
+    if (alreadyAdded) {
+      const currentPrice = Number(entry.price);
+      if (
+        (!Number.isFinite(savedEntry.price) || savedEntry.price <= 0) &&
+        Number.isFinite(currentPrice) &&
+        currentPrice > 0
+      ) {
+        const updatedEntry = {
+          ...savedEntry,
+          company: entry.company || savedEntry.company,
+          price: currentPrice,
+        };
+        setWatchlist((previous) =>
+          previous.map((stock) => stock === savedEntry ? updatedEntry : stock)
+        );
+        setStocks((previous) =>
+          previous.some((stock) => stock.symbol === savedEntry.symbol)
+            ? previous.map((stock) => stock.symbol === savedEntry.symbol ? updatedEntry : stock)
+            : [...previous, updatedEntry]
+        );
+        return;
+      }
+      setWatchlist((previous) =>
+        previous.filter(
+          (stock) =>
+            normalizeWatchlistSymbol(stock.symbol) !==
+            normalizeWatchlistSymbol(entry.symbol)
+        )
+      );
+      return;
+    }
+
+    const price = Number(entry.price);
+    const watchlistEntry = {
+      symbol: entry.symbol,
+      company: entry.company || entry.longname || entry.shortname || entry.symbol,
+      price: Number.isFinite(price) && price > 0 ? price : null,
+    };
+    setWatchlist((previous) => [...previous, watchlistEntry]);
+    if (Number.isFinite(watchlistEntry.price)) {
+      setStocks((previous) =>
+        previous.some((stock) => stock.symbol === watchlistEntry.symbol)
+          ? previous
+          : [...previous, watchlistEntry]
+      );
+    }
+    setWatchlistMessage('');
+  };
+
+  const resetVirtualPortfolio = () => {
+    localStorage.setItem(getLocalTradesKey(user), '[]');
+    localStorage.setItem(getLocalDepositsKey(user), '0');
+    localStorage.setItem(getLocalPendingOrdersKey(user), '[]');
+    localStorage.setItem(
+      getLocalPortfolioKey(user),
+      JSON.stringify({
+        version: 1,
+        cash: INITIAL_CASH,
+        holdings: {},
+        orders: [],
+        pendingOrders: [],
+        savedAt: new Date().toISOString(),
+      })
+    );
+    setCash(INITIAL_CASH);
+    setHoldings({});
+    setOrders([]);
+    setPendingOrders([]);
+    setPnlHistory([{
+      time: Date.now(),
+      realized: 0,
+      unrealized: 0,
+    }]);
+    setResetConfirmOpen(false);
   };
 
   const handleDeposit = async (event) => {
@@ -956,29 +1350,50 @@ export default function TradeNexusIndia() {
     setShareChartHoverIndex(null);
   };
 
-  const confirmOrder = async () => {
-    if (!modal || tradeSubmitting) return;
-    const { side, stock, qty } = modal;
-    const total = stock.price * qty;
+  const openTradeOrder = (side, stock, qty) => {
+    if (!stock) return;
+    if (side === 'SELL' && getAvailableSellQuantity(stock.symbol) < qty) {
+      setTradeError('Not enough unreserved shares available.');
+      return;
+    }
+
+    setTradeError(null);
+    setModal({
+      side,
+      stock,
+      qty,
+      orderType: 'MARKET',
+      limitPrice: stock.price.toFixed(2),
+      triggerPrice: stock.price.toFixed(2),
+    });
+  };
+
+  const executeTrade = async ({
+    side,
+    stock,
+    qty,
+    orderType = 'MARKET',
+    limitPrice = null,
+    triggerPrice = null,
+    pendingOrderId = null,
+  }) => {
+    const executionPrice = Number(stock.price);
+    const total = executionPrice * qty;
+    const charges = calculateTradeCharges(side, total);
     let tradePnl = 0;
 
     if (side === 'BUY') {
-      if (cash < total) {
-        setTradeError('Insufficient balance.');
-        return;
+      if (cash < total + charges.totalCharges) {
+        throw new Error('Insufficient balance for the trade and transaction charges.');
       }
     }
 
     if (side === 'SELL') {
       const holding = holdings[stock.symbol];
-
-      if (!holding || holding.qty < qty) {
-        setTradeError('Not enough shares available.');
-        return;
+      if (!holding || getAvailableSellQuantity(stock.symbol, pendingOrderId) < qty) {
+        throw new Error('Not enough unreserved shares available.');
       }
-
-      const pnl = (stock.price - holding.avgPrice) * qty;
-      tradePnl = pnl;
+      tradePnl = (executionPrice - holding.avgPrice) * qty;
     }
 
     setTradeSubmitting(true);
@@ -992,7 +1407,7 @@ export default function TradeNexusIndia() {
           stockName: stock.symbol,
           type: side,
           quantity: qty,
-          price: stock.price,
+          price: executionPrice,
         }),
       });
       let result = await readJsonResponse(response, 'Trade save');
@@ -1004,7 +1419,11 @@ export default function TradeNexusIndia() {
           stock_name: stock.symbol,
           transaction_type: side,
           quantity: qty,
-          price: stock.price,
+          price: executionPrice,
+          charges: charges.totalCharges,
+          order_type: orderType,
+          limit_price: limitPrice,
+          trigger_price: triggerPrice,
           trade_date: new Date().toISOString(),
         };
         localStorage.setItem(
@@ -1019,26 +1438,25 @@ export default function TradeNexusIndia() {
       }
 
       if (side === 'BUY') {
-        setCash((value) => value - total);
+        setCash((value) => value - total - charges.totalCharges);
         setHoldings((previous) => {
           const existing = previous[stock.symbol];
           if (!existing) {
             return {
               ...previous,
-              [stock.symbol]: { qty, avgPrice: stock.price },
+              [stock.symbol]: { qty, avgPrice: executionPrice },
             };
           }
-
           const newQty = existing.qty + qty;
           const avgPrice =
-            (existing.qty * existing.avgPrice + qty * stock.price) / newQty;
+            (existing.qty * existing.avgPrice + qty * executionPrice) / newQty;
           return {
             ...previous,
             [stock.symbol]: { qty: newQty, avgPrice },
           };
         });
       } else {
-        setCash((value) => value + total);
+        setCash((value) => value + total - charges.totalCharges);
         setHoldings((previous) => {
           const remainingQuantity = previous[stock.symbol].qty - qty;
           if (remainingQuantity === 0) {
@@ -1058,29 +1476,115 @@ export default function TradeNexusIndia() {
 
       setMarketPrices((previous) => ({
         ...previous,
-        [stock.symbol]: stock.price,
+        [stock.symbol]: executionPrice,
       }));
 
       const order = {
         id: result.id,
-        side: result.transaction_type,
-        symbol: result.stock_name,
-        qty: result.quantity,
-        price: Number(result.price),
+        side,
+        symbol: stock.symbol,
+        qty,
+        price: executionPrice,
         pnl: tradePnl,
-        total: Number(result.price) * result.quantity,
+        total,
+        charges: charges.totalCharges,
+        orderType,
         time: new Date(result.trade_date).toLocaleString(),
       };
-
       setOrders((previous) => [order, ...previous]);
       setSuccess(order);
       setModal(null);
     } catch (error) {
       setTradeError(error.message || 'Could not save this trade.');
+      throw error;
     } finally {
       setTradeSubmitting(false);
     }
   };
+
+  const confirmOrder = async () => {
+    if (!modal || tradeSubmitting) return;
+    const { side, stock, qty, orderType = 'MARKET', limitPrice, triggerPrice } = modal;
+    const selectedPrice = Number(orderType === 'LIMIT'
+      ? limitPrice
+      : orderType === 'SL'
+        ? triggerPrice
+        : stock.price);
+
+    if (orderType !== 'MARKET' && (!Number.isFinite(selectedPrice) || selectedPrice <= 0)) {
+      setTradeError(orderType === 'LIMIT' ? 'Enter a valid limit price.' : 'Enter a valid stop-loss trigger price.');
+      return;
+    }
+
+    if (orderType === 'MARKET') {
+      await executeTrade({ side, stock, qty });
+      return;
+    }
+
+    if (side === 'SELL') {
+      if (getAvailableSellQuantity(stock.symbol) < qty) {
+        setTradeError('Not enough unreserved shares available.');
+        return;
+      }
+    }
+
+    const pendingOrder = {
+      id: `pending-${Date.now()}`,
+      side,
+      stock,
+      qty,
+      orderType,
+      limitPrice: orderType === 'LIMIT' ? selectedPrice : null,
+      triggerPrice: orderType === 'SL' ? selectedPrice : null,
+      createdAt: new Date().toISOString(),
+    };
+    setPendingOrders((previous) => {
+      const updated = [pendingOrder, ...previous];
+      localStorage.setItem(getLocalPendingOrdersKey(user), JSON.stringify(updated));
+      return updated;
+    });
+    setSuccess({ ...pendingOrder, pending: true, total: selectedPrice * qty });
+    setModal(null);
+  };
+
+  useEffect(() => {
+    if (!user || pendingOrders.length === 0) return;
+
+    pendingOrders.forEach((pendingOrder) => {
+      const stock = stocks.find((item) => item.symbol === pendingOrder.stock.symbol);
+      if (!stock) return;
+
+      const marketPrice = stock.price;
+      const limitPrice = Number(pendingOrder.limitPrice);
+      const triggerPrice = Number(pendingOrder.triggerPrice);
+      const triggered =
+        pendingOrder.orderType === 'LIMIT'
+          ? pendingOrder.side === 'BUY'
+            ? marketPrice <= limitPrice
+            : marketPrice >= limitPrice
+          : pendingOrder.side === 'BUY'
+            ? marketPrice >= triggerPrice
+            : marketPrice <= triggerPrice;
+
+      if (!triggered) return;
+
+      setPendingOrders((previous) => {
+        const updated = previous.filter((item) => item.id !== pendingOrder.id);
+        localStorage.setItem(getLocalPendingOrdersKey(user), JSON.stringify(updated));
+        return updated;
+      });
+
+      executeTrade({
+        side: pendingOrder.side,
+        stock: { ...stock },
+        qty: pendingOrder.qty,
+        orderType: pendingOrder.orderType,
+        limitPrice: pendingOrder.limitPrice,
+        triggerPrice: pendingOrder.triggerPrice,
+        pendingOrderId: pendingOrder.id,
+      }).catch(() => {});
+    });
+  }, [stocks, pendingOrders, user]);
 
   if (!user) {
     return (
@@ -1131,7 +1635,8 @@ export default function TradeNexusIndia() {
             </g>
           </g>
         </svg>
-        <section className="login-card">
+        <main className="login-shell">
+        <section className="login-card" aria-label="Sign in to TradeNexus India">
           <header className="login-brand">
             <span className="login-brand-mark" aria-hidden="true">
               <svg viewBox="0 0 64 64">
@@ -1146,6 +1651,7 @@ export default function TradeNexusIndia() {
             <div>
               <p className="eyebrow">PAPER TRADING • NSE</p>
               <h1>TradeNexus <span>India</span></h1>
+              <p className="login-brand-tagline">Trading Your Market, At a Glance</p>
             </div>
           </header>
 
@@ -1153,6 +1659,19 @@ export default function TradeNexusIndia() {
             <h2>Welcome back</h2>
             <p>Sign in to follow the market and manage your portfolio.</p>
           </div>
+
+          <button
+            type="button"
+            className="guest-demo-button"
+            onClick={handleGuestDemo}
+          >
+            <span className="guest-demo-icon" aria-hidden="true">▶</span>
+            <span>
+              <strong>One-Click Instant Guest Demo</strong>
+              <small>Enter dashboard without credentials</small>
+            </span>
+            <span className="guest-demo-arrow" aria-hidden="true">→</span>
+          </button>
 
           <div className="login-methods" role="tablist" aria-label="Choose sign-in method">
             <button
@@ -1219,21 +1738,123 @@ export default function TradeNexusIndia() {
 
           <p className="login-demo-note">Demo app: any valid email or mobile number and password will continue.</p>
         </section>
+        <aside className="login-feature-preview" aria-label="TradeNexus feature preview">
+          <p className="eyebrow">PRACTICE WITH CONFIDENCE</p>
+          <h2>Your trading journey,<br /><span>without real-world risk.</span></h2>
+          <div className="login-feature-list">
+            <article className="login-feature">
+              <span className="feature-icon" aria-hidden="true">₹</span>
+              <div>
+                <strong>₹1,00,000 Virtual Capital</strong>
+                <p>Start with a substantial practice portfolio.</p>
+              </div>
+            </article>
+            <article className="login-feature">
+              <span className="feature-icon feature-icon-live" aria-hidden="true">N</span>
+              <div>
+                <strong>Real-time NSE Simulation</strong>
+                <p>Explore market movements in a live-feeling environment.</p>
+              </div>
+            </article>
+            <article className="login-feature">
+              <span className="feature-icon" aria-hidden="true">↗</span>
+              <div>
+                <strong>Portfolio Analytics</strong>
+                <p>Track positions, P&amp;L, and trading performance.</p>
+              </div>
+            </article>
+          </div>
+          <p className="login-disclaimer">
+            <strong>Educational disclaimer:</strong> TradeNexus India is a simulated paper trading platform.
+            It is not a SEBI-registered broker and does not offer real investments or financial services.
+          </p>
+        </aside>
+        </main>
       </div>
     );
   }
 
+  if (location.pathname === '/') {
+    return <Navigate to="/dashboard" replace />;
+  }
+  if (!APP_PAGES.some((page) => page.id === activePage)) {
+    return <Navigate to="/dashboard" replace />;
+  }
+  const PageComponent = {
+    dashboard: DashboardPage,
+    trading: TradingPage,
+    portfolio: PortfolioPage,
+    watchlist: WatchlistPage,
+    orders: OrdersPage,
+    analytics: AnalyticsPage,
+    settings: SettingsPage,
+  }[activePage];
+
   return (
     <div className="app-container">
-      <div className="dashboard">
+      <div className="app-shell">
+        <aside className="app-sidebar" aria-label="Main navigation">
+          <div className="sidebar-brand">
+            <span className="sidebar-brand-mark" aria-hidden="true">T</span>
+            <span>
+              <strong>TradeNexus</strong>
+              <small>INDIA · PAPER TRADING</small>
+            </span>
+          </div>
+          <p className="sidebar-label">WORKSPACE</p>
+          <nav className="sidebar-nav">
+            {APP_PAGES.map((page) => (
+              <NavLink
+                key={page.id}
+                to={page.path}
+                className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
+              >
+                <span className="sidebar-link-icon" aria-hidden="true">{page.icon}</span>
+                <span>{page.label}</span>
+                {page.id === 'orders' && pendingOrders.length > 0 && (
+                  <span className="sidebar-link-count">{pendingOrders.length}</span>
+                )}
+              </NavLink>
+            ))}
+          </nav>
+          <div className="sidebar-footer">
+            <span className="sidebar-status-dot" />
+            Simulated market data
+          </div>
+        </aside>
+
+        <div className="app-main-column">
+        <div className="dashboard">
         <header className="app-header">
           <div>
             <p className="eyebrow">PAPER TRADING • NSE</p>
             <h1>TradeNexus <span>India</span></h1>
-            <p className="header-subtitle">Your market, at a glance</p>
+            <p className="header-subtitle">
+              {activePage === 'dashboard'
+                ? 'Trading Your Market, At a Glance'
+                : `${APP_PAGES.find((page) => page.id === activePage)?.label} · Your market, at a glance`}
+            </p>
           </div>
 
           <div className="app-header-actions">
+            <span
+              className={`market-status-badge ${marketStatus === 'Open' ? 'market-is-open' : 'market-is-closed'}`}
+              title="Simulated weekday NSE hours: 09:15–15:30 IST; exchange holidays are not included"
+            >
+              <span aria-hidden="true" />
+              NSE Simulated · {marketStatus}
+            </span>
+            <button
+              type="button"
+              className="wallet-navbar-button"
+              onClick={() => {
+                setDepositError(null);
+                setDepositOpen(true);
+              }}
+            >
+              <span>VIRTUAL WALLET</span>
+              <strong>₹{cash.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+            </button>
             {!apkPromptHidden && (
               <button
                 className="dashboard-download-trigger get-android-app-btn"
@@ -1255,6 +1876,9 @@ export default function TradeNexusIndia() {
           </div>
         </header>
 
+        <PageComponent>
+        {activePage === 'dashboard' && (
+          <>
         <section className="metrics-grid" aria-label="Portfolio summary">
           <div className="metric-card metric-cash">
             <span className="metric-label">Available cash</span>
@@ -1271,22 +1895,122 @@ export default function TradeNexusIndia() {
             </button>
           </div>
 
-          <div className="metric-card metric-realized">
+          <div className={`metric-card metric-${getPnlTone(realizedPnL)}`}>
             <span className="metric-label">Realized P&amp;L</span>
             <div className="metric-value">₹{realizedPnL.toFixed(0)}</div>
           </div>
 
-          <div className="metric-card metric-unrealized">
+          <div className={`metric-card metric-${getPnlTone(unrealizedPnL)}`}>
             <span className="metric-label">Unrealized P&amp;L</span>
             <div className="metric-value">₹{unrealizedPnL.toFixed(0)}</div>
           </div>
 
-          <div className={`metric-card ${totalPnL >= 0 ? 'metric-positive' : 'metric-negative'}`}>
+          <div className={`metric-card metric-${getPnlTone(totalPnL)}`}>
             <span className="metric-label">Total P&amp;L</span>
             <div className="metric-value">₹{totalPnL.toFixed(0)}</div>
           </div>
         </section>
+            <section className="dashboard-summary-grid" aria-label="Investment summary">
+              <article className="dashboard-summary-card">
+                <span>Total invested</span>
+                <strong>₹{totalInvested.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+                <small>Across {Object.keys(holdings).length} active positions</small>
+              </article>
+              <article className={`dashboard-summary-card summary-${portfolioPnlTone}`}>
+                <span>Overall portfolio P&amp;L</span>
+                <strong>{portfolioPnl > 0 ? '+' : ''}₹{portfolioPnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+                <small className={getPnlValueClass(portfolioPnl)}>
+                  {portfolioPnl > 0 ? '+' : ''}{portfolioPnlPercent.toFixed(2)}% on invested value
+                </small>
+              </article>
+            </section>
+            <section className="market-overview-panel" aria-label="Top NSE stocks">
+              <div className="section-heading">
+                <div>
+                  <p className="eyebrow">MARKET OVERVIEW</p>
+                  <h2>Top NSE stocks</h2>
+                </div>
+                <NavLink className="text-navigation-link" to="/trading">Open trading →</NavLink>
+              </div>
+              <div className="market-overview-grid">
+                {initialStocks.slice(0, 6).map((listedStock) => {
+                  const stock = stocks.find((item) => item.symbol === listedStock.symbol) || listedStock;
+                  return (
+                    <article className="market-overview-item" key={listedStock.symbol}>
+                      <span>{listedStock.symbol}</span>
+                      <strong>₹{stock.price.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+                      <small>Simulated quote</small>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          </>
+        )}
 
+        {(activePage === 'portfolio' || activePage === 'analytics') && (
+        <section className="portfolio-analytics-card" aria-label="Portfolio P&amp;L and allocation">
+          <div className="portfolio-analytics-summary">
+            <div className="portfolio-analytics-heading">
+              <div>
+                <p className="eyebrow">PORTFOLIO MANAGEMENT</p>
+                <h2>P&amp;L Summary</h2>
+              </div>
+              <span className={`analytics-status-${portfolioPnlTone}`}>
+                {portfolioPnlTone === 'positive' ? 'Profit' : portfolioPnlTone === 'negative' ? 'Loss' : 'Break-even'}
+              </span>
+            </div>
+
+            <div className="portfolio-analytics-grid">
+              <div>
+                <span>Total Invested</span>
+                <strong>₹{totalInvested.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+              </div>
+              <div>
+                <span>Current Value</span>
+                <strong>₹{currentPortfolioValue.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong>
+              </div>
+              <div>
+                <span>Overall P&amp;L</span>
+                <strong className={`analytics-${portfolioPnlTone}`}>
+                  {portfolioPnl > 0 ? '+' : ''}₹{portfolioPnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                  {' '}({portfolioPnl > 0 ? '+' : ''}{portfolioPnlPercent.toFixed(2)}%)
+                </strong>
+              </div>
+              <div>
+                <span>Win Rate</span>
+                <strong>{winRate.toFixed(0)}%</strong>
+              </div>
+            </div>
+          </div>
+
+          <div className="portfolio-allocation">
+            <div
+              className="allocation-donut"
+              style={{ background: `conic-gradient(${allocationGradient})` }}
+              role="img"
+              aria-label="Stock-wise portfolio allocation"
+            >
+              <div>
+                <strong>₹{currentPortfolioValue.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</strong>
+                <span>Total holdings</span>
+              </div>
+            </div>
+            <div className="allocation-legend">
+              {allocationSegments.map((segment) => (
+                <div key={segment.symbol}>
+                  <span className="allocation-swatch" style={{ background: segment.color }} />
+                  <strong>{segment.symbol}</strong>
+                  <span>{segment.share.toFixed(1)}%</span>
+                </div>
+              ))}
+              {allocationSegments.length === 0 && <p>No holdings allocated yet.</p>}
+            </div>
+          </div>
+        </section>
+        )}
+
+        {activePage === 'analytics' && (
         <section className="pnl-panel" aria-labelledby="pnl-chart-title">
           <div className="pnl-panel-heading">
             <div>
@@ -1363,10 +2087,10 @@ export default function TradeNexusIndia() {
                   })}
                 </time>
               )}
-              <strong>
+              <strong className={getPnlValueClass(hoveredPnlPoint?.realized ?? chartHistory[chartHistory.length - 1]?.realized ?? realizedPnL)}>
                 Realized ₹{(hoveredPnlPoint?.realized ?? chartHistory[chartHistory.length - 1]?.realized ?? realizedPnL).toFixed(0)}
               </strong>
-              <strong>
+              <strong className={getPnlValueClass(hoveredPnlPoint?.unrealized ?? chartHistory[chartHistory.length - 1]?.unrealized ?? unrealizedPnL)}>
                 Unrealized ₹{(hoveredPnlPoint?.unrealized ?? chartHistory[chartHistory.length - 1]?.unrealized ?? unrealizedPnL).toFixed(0)}
               </strong>
             </div>
@@ -1548,11 +2272,11 @@ export default function TradeNexusIndia() {
                       timeStyle: 'short',
                     })}
                   </time>
-                  <strong className={hoveredPnlPoint.realized + hoveredPnlPoint.unrealized < 0 ? 'loss-value' : 'profit-value'}>
+                  <strong className={getPnlValueClass(hoveredPnlPoint.realized + hoveredPnlPoint.unrealized)}>
                     Total P&amp;L ₹{(hoveredPnlPoint.realized + hoveredPnlPoint.unrealized).toFixed(2)}
                   </strong>
-                  <span>Realized ₹{hoveredPnlPoint.realized.toFixed(2)}</span>
-                  <span>Unrealized ₹{hoveredPnlPoint.unrealized.toFixed(2)}</span>
+                  <span className={getPnlValueClass(hoveredPnlPoint.realized)}>Realized ₹{hoveredPnlPoint.realized.toFixed(2)}</span>
+                  <span className={getPnlValueClass(hoveredPnlPoint.unrealized)}>Unrealized ₹{hoveredPnlPoint.unrealized.toFixed(2)}</span>
                 </div>
               )}
               <div className="pnl-time-labels" style={{ width: pnlChart.width }}>
@@ -1564,7 +2288,10 @@ export default function TradeNexusIndia() {
           </div>
           <p className="pnl-chart-footnote">Live portfolio P&amp;L across the selected period. Hover over the chart to inspect dated values; gains glow green and losses glow red.</p>
         </section>
+        )}
 
+        {(activePage === 'trading' || activePage === 'watchlist') && (
+          <>
         <label className="search-panel">
           <svg className="search-icon" viewBox="0 0 24 24" aria-hidden="true">
             <circle cx="11" cy="11" r="7" />
@@ -1580,6 +2307,7 @@ export default function TradeNexusIndia() {
           />
           <span className="search-hint">NSE / BSE</span>
         </label>
+        {watchlistMessage && <p className="watchlist-message" role="status">{watchlistMessage}</p>}
 
         {normalizedSearch.length > 0 && normalizedSearch.length < 2 && (
           <p className="lookup-message search-status-message">Enter at least 2 characters to search.</p>
@@ -1599,22 +2327,37 @@ export default function TradeNexusIndia() {
             {shareSearchResults.length > 0 && (
               <div className="lookup-results">
                 {shareSearchResults.map((result) => (
-                  <button
-                    type="button"
-                    key={result.symbol}
-                    className={`lookup-result ${selectedShare?.symbol === result.symbol ? 'selected' : ''}`}
-                    onClick={() => {
-                      setSelectedShare(result);
-                      setShareChartRange('1d');
-                      setShareChartHoverIndex(null);
-                    }}
-                  >
-                    <span>
-                      <strong>{result.symbol.replace(/\.(NS|BO)$/i, '')}</strong>
-                      <small>{result.longname || result.shortname || result.symbol}</small>
-                    </span>
-                    <span className="lookup-result-exchange">{result.exchDisp || 'India'}</span>
-                  </button>
+                  <div className="lookup-result-row" key={result.symbol}>
+                    <button
+                      type="button"
+                      className={`lookup-result ${selectedShare?.symbol === result.symbol ? 'selected' : ''}`}
+                      onClick={() => {
+                        setSelectedShare(result);
+                        setShareChartRange('1d');
+                        setShareChartHoverIndex(null);
+                      }}
+                    >
+                      <span>
+                        <strong>{result.symbol.replace(/\.(NS|BO)$/i, '')}</strong>
+                        <small>{result.longname || result.shortname || result.symbol}</small>
+                      </span>
+                      <span className="lookup-result-exchange">{result.exchDisp || 'India'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`watchlist-star ${isWatchlisted(result.symbol) ? 'is-watched' : ''}`}
+                      aria-label={`${isWatchlisted(result.symbol) ? 'Remove' : 'Add'} ${result.symbol.replace(/\.(NS|BO)$/i, '')} ${isWatchlisted(result.symbol) ? 'from' : 'to'} watchlist`}
+                      aria-pressed={isWatchlisted(result.symbol)}
+                      title={isWatchlisted(result.symbol) ? 'Remove from watchlist' : 'Add to watchlist'}
+                      onClick={() => toggleWatchlist({
+                        symbol: result.symbol,
+                        company: result.longname || result.shortname || result.symbol,
+                        price: result.regularMarketPrice,
+                      })}
+                    >
+                      {isWatchlisted(result.symbol) ? '★' : '☆'}
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -1891,16 +2634,22 @@ export default function TradeNexusIndia() {
           )}
         </section>
         )}
+          </>
+        )}
 
-        <main className="content-grid">
+        {['trading', 'watchlist', 'portfolio', 'orders'].includes(activePage) && (
+        <main className={`content-grid ${activePage === 'trading' || activePage === 'watchlist' ? 'market-page-grid' : 'single-panel-grid'}`}>
+          {(activePage === 'trading' || activePage === 'watchlist') && (
           <section className="market-section" aria-label="Stocks">
             <div className="section-heading">
               <div>
-                <p className="eyebrow">LIVE WATCHLIST + MARKET SEARCH</p>
-                <h2>Explore stocks</h2>
+                <p className="eyebrow">{activePage === 'watchlist' ? 'YOUR FAVORITES' : 'NSE/BSE MARKET'}</p>
+                <h2>{activePage === 'watchlist' ? 'Watchlist' : 'Explore stocks'}</h2>
               </div>
               <span className="stock-count">
-                {filteredStocks.length + (selectedShare && shareDetailsStatus === 'ready' ? 1 : 0)} symbols
+                {activePage === 'watchlist'
+                  ? `${watchlist.length} watchlist ${watchlist.length === 1 ? 'symbol' : 'symbols'}`
+                  : `${stocks.length} NSE/BSE ${stocks.length === 1 ? 'stock' : 'stocks'}`}
               </span>
             </div>
             {selectedShare && shareDetailsStatus === 'ready' && shareDetails && (() => {
@@ -1909,7 +2658,7 @@ export default function TradeNexusIndia() {
                 ? meta.regularMarketPrice
                 : shareSeries[shareSeries.length - 1]?.price;
               const qty = quantities[selectedShare.symbol] ?? 1;
-              const holdingQuantity = holdings[selectedShare.symbol]?.qty ?? 0;
+              const holdingQuantity = getAvailableSellQuantity(selectedShare.symbol);
               const company = meta.longName || selectedShare.longname || selectedShare.shortname;
               const stock = { symbol: selectedShare.symbol, company, price: quotePrice };
               const currency = meta.currency || 'INR';
@@ -1928,7 +2677,24 @@ export default function TradeNexusIndia() {
                 <article className="stock-card market-search-stock-card">
                   <div className="stock-card-heading">
                     <div>
-                      <div className="stock-symbol">{selectedShare.symbol.replace(/\.(NS|BO)$/i, '')}</div>
+                      <div className="stock-symbol-row">
+                        <span
+                          className={`stock-brand-logo stock-brand-${getStockBrandMark(stock.symbol).tone}`}
+                          aria-hidden="true"
+                        >
+                          {getStockBrandMark(stock.symbol).mark}
+                        </span>
+                        <div className="stock-symbol">{selectedShare.symbol.replace(/\.(NS|BO)$/i, '')}</div>
+                        <button
+                          type="button"
+                          className={`watchlist-star ${isWatchlisted(stock.symbol) ? 'is-watched' : ''}`}
+                          aria-label={`${isWatchlisted(stock.symbol) ? 'Remove' : 'Add'} ${selectedShare.symbol.replace(/\.(NS|BO)$/i, '')} ${isWatchlisted(stock.symbol) ? 'from' : 'to'} watchlist`}
+                          aria-pressed={isWatchlisted(stock.symbol)}
+                          onClick={() => toggleWatchlist(stock)}
+                        >
+                          {isWatchlisted(stock.symbol) ? '★' : '☆'}
+                        </button>
+                      </div>
                       <div className="stock-company">{company}</div>
                       <div className="market-search-exchange">
                         {meta.fullExchangeName || selectedShare.exchDisp || 'NSE/BSE'} · Live market lookup
@@ -1959,7 +2725,7 @@ export default function TradeNexusIndia() {
                     <div><span>Sector / Industry</span><strong>{selectedShare.sectorDisp || selectedShare.sector || '—'} / {selectedShare.industryDisp || selectedShare.industry || '—'}</strong></div>
                   </div>
 
-                  <div className="quantity-area">
+                  {activePage === 'trading' && <div className="quantity-area">
                     <div className="quantity-control">
                       <button
                         type="button"
@@ -1997,10 +2763,7 @@ export default function TradeNexusIndia() {
                         type="button"
                         className="trade-button buy-button"
                         disabled={!Number.isFinite(quotePrice) || quotePrice <= 0}
-                        onClick={() => {
-                          setTradeError(null);
-                          setModal({ side: 'BUY', stock, qty });
-                        }}
+                        onClick={() => openTradeOrder('BUY', stock, qty)}
                       >
                         ↗ Buy
                       </button>
@@ -2008,15 +2771,12 @@ export default function TradeNexusIndia() {
                         type="button"
                         className="trade-button sell-button"
                         disabled={!Number.isFinite(quotePrice) || quotePrice <= 0 || holdingQuantity < qty}
-                        onClick={() => {
-                          setTradeError(null);
-                          setModal({ side: 'SELL', stock, qty });
-                        }}
+                        onClick={() => openTradeOrder('SELL', stock, qty)}
                       >
                         ↘ Sell
                       </button>
                     </div>
-                  </div>
+                  </div>}
                   <p className="market-stock-quote-time">
                     Quote time: {meta.regularMarketTime ? new Date(meta.regularMarketTime * 1000).toLocaleString() : 'Not provided'}
                   </p>
@@ -2028,7 +2788,10 @@ export default function TradeNexusIndia() {
               <p className="lookup-message">Loading market details for {selectedShare.symbol}…</p>
             )}
             {filteredStocks.map((stock) => {
+              const currentPrice = marketPrices[stock.symbol] ?? stock.price;
+              const tradeStock = { ...stock, price: currentPrice };
               const qty = quantities[stock.symbol] ?? 1;
+              const holdingQuantity = getAvailableSellQuantity(stock.symbol);
               const history = marketHistory[stock.symbol];
               const historyPoints = history?.points || [];
               const firstPrice = historyPoints[0]?.price;
@@ -2102,11 +2865,32 @@ export default function TradeNexusIndia() {
                 <article key={stock.symbol} className="stock-card">
                   <div className="stock-card-heading">
                     <div>
-                      <div className="stock-symbol">{stock.symbol}</div>
-                      <div className="stock-company">{stock.company}</div>
+                      <div className="stock-symbol-row">
+                        <span
+                          className={`stock-brand-logo stock-brand-${getStockBrandMark(stock.symbol).tone}`}
+                          aria-hidden="true"
+                        >
+                          {getStockBrandMark(stock.symbol).mark}
+                        </span>
+                        <div className="stock-symbol">{stock.symbol.replace(/\.(NS|BO)$/i, '')}</div>
+                        <button
+                          type="button"
+                          className={`watchlist-star ${isWatchlisted(stock.symbol) ? 'is-watched' : ''}`}
+                          aria-label={`${isWatchlisted(stock.symbol) ? 'Remove' : 'Add'} ${stock.symbol.replace(/\.(NS|BO)$/i, '')} ${isWatchlisted(stock.symbol) ? 'from' : 'to'} watchlist`}
+                          aria-pressed={isWatchlisted(stock.symbol)}
+                          title={isWatchlisted(stock.symbol) ? 'Remove from watchlist' : 'Add to watchlist'}
+                          onClick={() => toggleWatchlist(tradeStock)}
+                        >
+                          {isWatchlisted(stock.symbol) ? '★' : '☆'}
+                        </button>
+                      </div>
+                      <div className="stock-company-row">
+                        <div className="stock-company">{stock.company}</div>
+                        <span className="stock-exchange-tag">NSE</span>
+                      </div>
                     </div>
 
-                    <div className="stock-price">₹{stock.price.toFixed(2)}</div>
+                    <div className="stock-price">₹{currentPrice.toFixed(2)}</div>
                   </div>
 
                   <div className={`price-chart ${trendUp ? 'trend-up' : 'trend-down'}`}>
@@ -2302,7 +3086,7 @@ export default function TradeNexusIndia() {
                                   timeStyle: 'short',
                                 })}
                               </time>
-                              <strong className={hoveredHistoryPoint.price < firstPrice ? 'loss-value' : 'profit-value'}>
+                              <strong className={getPnlValueClass(hoveredHistoryPoint.price - firstPrice)}>
                                 ₹{hoveredHistoryPoint.price.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
                               </strong>
                               <span>
@@ -2334,7 +3118,7 @@ export default function TradeNexusIndia() {
                     )}
                   </div>
 
-                  <div className="quantity-area">
+                  {activePage === 'trading' && <div className="quantity-area">
                     <div className="quantity-control">
                       <button
                         type="button"
@@ -2371,41 +3155,45 @@ export default function TradeNexusIndia() {
                     </div>
 
                     <div className="minimum-note">Minimum order: 1 share</div>
-                    <div className="estimated-total">Estimated total <strong>₹{(stock.price * qty).toFixed(2)}</strong></div>
-                  </div>
+                    <div className="estimated-total">Estimated total <strong>₹{(currentPrice * qty).toFixed(2)}</strong></div>
+                  </div>}
 
-                  <div className="trade-actions">
+                  {activePage === 'trading' && <div className="trade-actions">
                     <button
+                      type="button"
                       className="trade-button buy-button"
-                      onClick={() => {
-                        setTradeError(null);
-                        setModal({ side: 'BUY', stock, qty });
-                      }}
+                      disabled={!Number.isFinite(currentPrice) || currentPrice <= 0}
+                      onClick={() => openTradeOrder('BUY', tradeStock, qty)}
                     >
                       <span aria-hidden="true">↗</span>
                       Buy
                     </button>
 
                     <button
+                      type="button"
                       className="trade-button sell-button"
-                      onClick={() => {
-                        setTradeError(null);
-                        setModal({ side: 'SELL', stock, qty });
-                      }}
+                      disabled={!Number.isFinite(currentPrice) || currentPrice <= 0 || holdingQuantity < qty}
+                      onClick={() => openTradeOrder('SELL', tradeStock, qty)}
                     >
                       <span aria-hidden="true">↘</span>
                       Sell
                     </button>
-                  </div>
+                  </div>}
                 </article>
               );
             })}
             {filteredStocks.length === 0 && normalizedSearch.length === 1 && (
               <div className="empty-state">No watchlist shares match “{normalizedSearch}”. Enter at least 2 characters to search the full NSE/BSE market.</div>
             )}
+            {filteredStocks.length === 0 && normalizedSearch.length === 0 && (
+              <div className="empty-state">Your watchlist is empty. Search NSE/BSE shares above and tap the star to add one.</div>
+            )}
           </section>
+          )}
 
+          {(activePage === 'portfolio' || activePage === 'orders') && (
           <aside className="portfolio-section">
+            {activePage === 'portfolio' && (
             <section className="side-panel">
               <div className="section-heading compact-heading">
                 <div>
@@ -2415,22 +3203,55 @@ export default function TradeNexusIndia() {
                 <span className="panel-icon holdings-icon" aria-hidden="true">▦</span>
               </div>
 
-              {Object.entries(holdings).map(([symbol, h]) => (
-                <div key={symbol} className="holding-row">
-                  <span className="holding-symbol">{symbol}</span>
-                  <span className="holding-quantity">{h.qty} shares</span>
-                </div>
-              ))}
+              {portfolioPositions.map((position) => {
+                const holding = holdings[position.symbol];
+                const currentPrice = position.currentValue / holding.qty;
+                return (
+                  <article key={position.symbol} className="portfolio-holding-card">
+                    <div className="holding-row">
+                      <span className="holding-symbol">{position.symbol.replace(/\.(NS|BO)$/i, '')}</span>
+                      <strong>{holding.qty} shares</strong>
+                    </div>
+                    <div className="holding-details-grid">
+                      <span>Avg. buy <strong>₹{holding.avgPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong></span>
+                      <span>Current <strong>₹{currentPrice.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</strong></span>
+                    </div>
+                    <div className={`holding-pnl analytics-${getPnlTone(position.pnl)}`}>
+                      {position.pnl > 0 ? '+' : ''}₹{position.pnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </div>
+                  </article>
+                );
+              })}
               {Object.keys(holdings).length === 0 && <p className="empty-panel">Your holdings will appear here.</p>}
             </section>
+            )}
 
+            {activePage === 'orders' && (
             <section className="side-panel">
               <div className="section-heading compact-heading">
                 <div>
-                  <p className="eyebrow">RECENT ACTIVITY</p>
-                  <h2>Orders</h2>
+                  <p className="eyebrow">ORDER HISTORY</p>
+                  <h2>Completed &amp; pending</h2>
                 </div>
                 <span className="panel-icon orders-icon" aria-hidden="true">↗</span>
+              </div>
+
+              <div className="order-status-filters" role="group" aria-label="Filter orders by status">
+                {[
+                  ['ALL', 'All'],
+                  ['COMPLETED', 'Completed'],
+                  ['PENDING', 'Pending'],
+                ].map(([filter, label]) => (
+                  <button
+                    key={filter}
+                    type="button"
+                    className={orderFilter === filter ? 'active' : ''}
+                    aria-pressed={orderFilter === filter}
+                    onClick={() => setOrderFilter(filter)}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
 
               {ordersError && <p className="order-error" role="alert">{ordersError}</p>}
@@ -2439,17 +3260,87 @@ export default function TradeNexusIndia() {
                   Server trade storage is not configured. Trades are saved in this browser only and will not sync across devices.
                 </p>
               )}
-              {orders.map((o) => (
+              {showPendingOrders && pendingOrders.length > 0 && (
+                <div className="pending-orders">
+                  <p className="pending-orders-title">Pending orders</p>
+                  {pendingOrders.map((pendingOrder) => (
+                    <div key={pendingOrder.id} className="pending-order-row">
+                      <div>
+                        <strong className={pendingOrder.side === 'BUY' ? 'order-buy' : 'order-sell'}>
+                          {pendingOrder.side} {pendingOrder.stock.symbol.replace(/\.(NS|BO)$/i, '')}
+                        </strong>
+                        <span>{pendingOrder.qty} shares · {pendingOrder.orderType === 'SL' ? 'Stop-Loss' : 'Limit'} @ ₹{(pendingOrder.limitPrice || pendingOrder.triggerPrice).toFixed(2)}</span>
+                        <small>{new Date(pendingOrder.createdAt).toLocaleString('en-IN')}</small>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`Cancel pending ${pendingOrder.side} order for ${pendingOrder.stock.symbol}`}
+                        onClick={() => setPendingOrders((previous) => {
+                          const updated = previous.filter((item) => item.id !== pendingOrder.id);
+                          localStorage.setItem(getLocalPendingOrdersKey(user), JSON.stringify(updated));
+                          return updated;
+                        })}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {visibleOrders.map((o) => (
                 <div key={o.id} className="order-row">
                   <span className={`order-side ${o.side === 'BUY' ? 'order-buy' : 'order-sell'}`}>{o.side}</span>
-                  <span className="order-details">{o.symbol} · {o.qty} shares</span>
-                  <span className="order-total">₹{o.total.toFixed(0)}</span>
+                  <div className="order-history-details">
+                    <strong>{o.symbol.replace(/\.(NS|BO)$/i, '')} · {o.qty} shares</strong>
+                    <span>{o.orderType || 'Market'} · ₹{Number(o.price).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
+                    <small>{o.time}</small>
+                  </div>
+                  <span className="order-total">₹{Number(o.total).toLocaleString('en-IN', { maximumFractionDigits: 2 })}</span>
                 </div>
               ))}
-              {orders.length === 0 && <p className="empty-panel">Your confirmed orders will appear here.</p>}
+              {orderFilter !== 'PENDING' && orders.length === 0 && <p className="empty-panel">Your completed orders will appear here.</p>}
+              {orderFilter === 'PENDING' && pendingOrders.length === 0 && <p className="empty-panel">There are no pending orders.</p>}
             </section>
+            )}
           </aside>
+          )}
         </main>
+        )}
+        {activePage === 'settings' && (
+          <section className="settings-grid">
+            <article className="settings-card">
+              <p className="eyebrow">PROFILE</p>
+              <h3>Demo account</h3>
+              <div className="settings-profile-row">
+                <span className="settings-avatar">{String(user).slice(0, 1).toUpperCase()}</span>
+                <div>
+                  <strong>{user}</strong>
+                  <span>Virtual paper-trading profile</span>
+                </div>
+              </div>
+              <p className="settings-note">Your virtual wallet, trades, holdings, and watchlist are saved in this browser’s LocalStorage for this profile.</p>
+            </article>
+            <article className="settings-card settings-danger-zone">
+              <p className="eyebrow">VIRTUAL PORTFOLIO</p>
+              <h3>Reset demo data</h3>
+              <p>Restore the wallet to ₹1,00,000 and clear holdings, orders, deposits, and pending orders. Your watchlist stays saved.</p>
+              <button
+                type="button"
+                className="reset-portfolio-button"
+                onClick={() => setResetConfirmOpen(true)}
+              >
+                Reset Virtual Portfolio
+              </button>
+            </article>
+            <article className="settings-card settings-disclaimer-card">
+              <p className="eyebrow">EDUCATIONAL USE ONLY</p>
+              <h3>Important disclaimer</h3>
+              <p>TradeNexus India is a simulated paper trading platform for educational purposes only. Prices, orders, and portfolio results are simulated and may not reflect real market execution.</p>
+              <p>This app is not a SEBI-registered broker and does not provide investment advice or real trading services.</p>
+            </article>
+          </section>
+        )}
+        </PageComponent>
 
         <footer className="dashboard-footer">
           <span>Developed by</span>
@@ -2495,6 +3386,34 @@ export default function TradeNexusIndia() {
               >
                 Download Android app
               </a>
+            </section>
+          </div>
+        )}
+
+        {resetConfirmOpen && (
+          <div className="order-dialog-backdrop">
+            <section className="order-dialog reset-dialog" role="dialog" aria-modal="true" aria-labelledby="reset-dialog-title">
+              <p className="eyebrow">PORTFOLIO RESET</p>
+              <h2 id="reset-dialog-title">Reset your virtual portfolio?</h2>
+              <p className="reset-dialog-copy">
+                This will restore your wallet to ₹1,00,000 and clear all holdings, pending orders, deposits, and trade history.
+              </p>
+              <div className="dialog-actions">
+                <button
+                  type="button"
+                  className="dialog-button cancel-order-button"
+                  onClick={() => setResetConfirmOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="dialog-button reset-confirm-button"
+                  onClick={resetVirtualPortfolio}
+                >
+                  Reset Portfolio
+                </button>
+              </div>
             </section>
           </div>
         )}
@@ -2553,12 +3472,89 @@ export default function TradeNexusIndia() {
               <p className="eyebrow">REVIEW TRADE</p>
               <h2 id="order-dialog-title">Confirm {modal.side === 'BUY' ? 'Buy' : 'Sell'} Order</h2>
 
+              <div className="order-type-tabs" role="tablist" aria-label="Order type">
+                {[
+                  ['MARKET', 'Market'],
+                  ['LIMIT', 'Limit'],
+                  ['SL', 'Stop-Loss'],
+                ].map(([orderType, label]) => (
+                  <button
+                    key={orderType}
+                    type="button"
+                    role="tab"
+                    aria-selected={modal.orderType === orderType}
+                    className={modal.orderType === orderType ? 'active' : ''}
+                    onClick={() => setModal((previous) => ({ ...previous, orderType, limitPrice: previous.limitPrice || previous.stock.price.toFixed(2), triggerPrice: previous.triggerPrice || previous.stock.price.toFixed(2) }))}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {modal.orderType === 'LIMIT' && (
+                <label className="order-price-field">
+                  <span>Limit price</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={modal.limitPrice}
+                    onChange={(event) => setModal((previous) => ({ ...previous, limitPrice: event.target.value }))}
+                  />
+                </label>
+              )}
+
+              {modal.orderType === 'SL' && (
+                <label className="order-price-field">
+                  <span>SL trigger price</span>
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={modal.triggerPrice}
+                    onChange={(event) => setModal((previous) => ({ ...previous, triggerPrice: event.target.value }))}
+                  />
+                </label>
+              )}
+
+              {(() => {
+                const orderPrice = modal.orderType === 'LIMIT'
+                  ? Number(modal.limitPrice)
+                  : modal.orderType === 'SL'
+                    ? Number(modal.triggerPrice)
+                    : modal.stock.price;
+                const tradeValue = (Number.isFinite(orderPrice) ? orderPrice : modal.stock.price) * modal.qty;
+                const charges = calculateTradeCharges(modal.side, tradeValue);
+                return (
               <div className="order-summary">
                 <div><span>Side</span><strong className={modal.side === 'BUY' ? 'summary-buy' : 'summary-sell'}>{modal.side}</strong></div>
                 <div><span>Stock</span><strong>{modal.stock.symbol}</strong></div>
+                <div><span>Company</span><strong>{modal.stock.company}</strong></div>
                 <div><span>Quantity</span><strong>{modal.qty} shares</strong></div>
-                <div className="summary-total"><span>Estimated total</span><strong>₹{(modal.stock.price * modal.qty).toFixed(2)}</strong></div>
+                <div>
+                  <span>{modal.side === 'BUY' ? 'Available wallet balance' : 'Available holdings'}</span>
+                  <strong>
+                    {modal.side === 'BUY'
+                      ? `₹${cash.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+                      : `${getAvailableSellQuantity(modal.stock.symbol)} shares`}
+                  </strong>
+                </div>
+                <div><span>Execution price</span><strong>₹{(Number.isFinite(orderPrice) ? orderPrice : modal.stock.price).toFixed(2)}</strong></div>
+                <div><span>Brokerage</span><strong>₹{charges.brokerage.toFixed(2)}</strong></div>
+                <div><span>STT</span><strong>₹{charges.stt.toFixed(2)}</strong></div>
+                <div><span>GST</span><strong>₹{charges.gst.toFixed(2)}</strong></div>
+                <div><span>Stamp Duty</span><strong>₹{charges.stampDuty.toFixed(2)}</strong></div>
+                <div><span>Total charges</span><strong>₹{charges.totalCharges.toFixed(2)}</strong></div>
+                <div className="summary-total">
+                  <span>{modal.side === 'BUY' ? 'Total debit' : 'Net credit'}</span>
+                  <strong>₹{(modal.side === 'BUY'
+                    ? tradeValue + charges.totalCharges
+                    : tradeValue - charges.totalCharges
+                  ).toFixed(2)}</strong>
+                </div>
               </div>
+                );
+              })()}
 
               {tradeError && <p className="order-error" role="alert">{tradeError}</p>}
 
@@ -2580,11 +3576,16 @@ export default function TradeNexusIndia() {
             <div className="success-dialog" role="dialog" aria-modal="true" aria-labelledby="success-dialog-title">
               <div className="success-check" aria-hidden="true">✓</div>
 
-              <p className="eyebrow success-eyebrow">TRADE COMPLETE</p>
-              <h2 id="success-dialog-title">Order Successful</h2>
+              <p className="eyebrow success-eyebrow">{success.pending ? 'ORDER PLACED' : 'TRADE COMPLETE'}</p>
+              <h2 id="success-dialog-title">{success.pending ? 'Pending Order Created' : 'Order Successful'}</h2>
 
-              <p className="success-details">{success.side} {success.symbol} <span>·</span> {success.qty} shares</p>
-              <p className="success-total">₹{success.total.toFixed(2)}</p>
+              <p className="success-details">
+                {success.side} {success.symbol || success.stock?.symbol} <span>·</span> {success.qty} shares
+                {success.pending && <><span> · </span>{success.orderType === 'SL' ? 'Stop-Loss' : 'Limit'} trigger</>}
+              </p>
+              {success.pending
+                ? <p className="success-total">Trigger ₹{(success.limitPrice || success.triggerPrice).toFixed(2)}</p>
+                : <p className="success-total">₹{success.total.toFixed(2)}{Number.isFinite(success.charges) ? ` · Charges ₹${success.charges.toFixed(2)}` : ''}</p>}
 
               <button className="success-done-button" onClick={() => setSuccess(null)}>
                 Done
@@ -2592,6 +3593,21 @@ export default function TradeNexusIndia() {
             </div>
           </div>
         )}
+      </div>
+        <nav className="mobile-bottom-nav" aria-label="Mobile navigation">
+          {APP_PAGES.map((page) => (
+            <NavLink
+              key={page.id}
+              to={page.path}
+              className={({ isActive }) => `mobile-nav-link ${isActive ? 'active' : ''}`}
+              aria-label={page.label}
+            >
+              <span aria-hidden="true">{page.icon}</span>
+              <small>{page.label}</small>
+            </NavLink>
+          ))}
+        </nav>
+        </div>
       </div>
     </div>
   );
