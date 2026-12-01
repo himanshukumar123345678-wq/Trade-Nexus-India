@@ -11,6 +11,7 @@
     { "source": "/profile", "destination": "/" },
     { "source": "/stock/(.*)", "destination": "/" },
     { "source": "/stocks/(.*)", "destination": "/" },
-    { "source": "/trade/(.*)", "destination": "/" }
+    { "source": "/trade/(.*)", "destination": "/" },
+    { "source": "/(.*)", "destination": "/" }
   ]
 }
