@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import handleAuthRequest from '../server/auth.mjs';
-import { getDatabasePool, DatabaseConfigurationError } from '../server/database.mjs';
+import {
+  databaseErrorResponse,
+  getDatabasePool,
+  DatabaseConfigurationError,
+} from '../server/database.mjs';
 import authHandler from '../api/auth.js';
 import tradeHandler from '../api/trade.js';
 
@@ -103,6 +107,28 @@ test('invalid MySQL port is rejected as configuration without opening a connecti
   }
 });
 
+test('database errors report safe actionable messages for missing schema and denied credentials', async () => {
+  const missingSchema = databaseErrorResponse({
+    code: 'ER_NO_SUCH_TABLE',
+    sqlMessage: 'Sensitive database details',
+  });
+  const deniedCredentials = databaseErrorResponse({
+    code: 'ER_ACCESS_DENIED_ERROR',
+    sqlMessage: 'Sensitive database details',
+  });
+
+  assert.equal(missingSchema.status, 503);
+  assert.deepEqual(await missingSchema.json(), {
+    code: 'DATABASE_SCHEMA_MISSING',
+    error: 'Account database tables are missing. Apply the database schema and migrations, then try again.',
+  });
+  assert.equal(deniedCredentials.status, 503);
+  assert.deepEqual(await deniedCredentials.json(), {
+    code: 'DATABASE_ACCESS_DENIED',
+    error: 'MySQL rejected the configured credentials. Check MYSQL_USER and MYSQL_PASSWORD.',
+  });
+});
+
 test('Vercel auth function forwards parsed JSON bodies and response cookies', async () => {
   await withoutMysqlConfiguration(async () => {
     const request = {
@@ -126,6 +152,36 @@ test('Vercel auth function forwards parsed JSON bodies and response cookies', as
     assert.equal(response.statusCode, 200);
     assert.deepEqual(JSON.parse(response.body), { success: true });
     assert.match(response.headers['set-cookie'], /Max-Age=0/);
+  });
+});
+
+test('Vercel auth adapter removes stale framing headers for parsed JSON bodies', async () => {
+  await withoutMysqlConfiguration(async () => {
+    const request = {
+      method: 'POST',
+      url: '/api/auth',
+      headers: {
+        host: 'app.test',
+        'content-type': 'application/json',
+        'content-length': '999',
+        'transfer-encoding': 'chunked',
+      },
+      body: { action: 'invalid' },
+    };
+    const response = {
+      headers: {},
+      setHeader(name, value) {
+        this.headers[name] = value;
+      },
+      end(body) {
+        this.body = body;
+      },
+    };
+
+    await authHandler(request, response);
+
+    assert.equal(response.statusCode, 400);
+    assert.deepEqual(JSON.parse(response.body), { error: 'Choose sign in or create account.' });
   });
 });
 

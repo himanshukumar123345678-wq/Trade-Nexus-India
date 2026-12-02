@@ -24,6 +24,9 @@ export default async function tradeHandler(request, response) {
         headers.set(name, Array.isArray(value) ? value.join(', ') : String(value));
       }
     });
+    headers.delete('content-length');
+    headers.delete('transfer-encoding');
+    headers.delete('connection');
 
     const url = createRequestUrl(request);
     const body = method === 'GET' || method === 'HEAD'
