@@ -419,7 +419,7 @@ export default function TradeNexusIndia() {
       }
 
       try {
-        const response = await fetch('/api/auth');
+        const response = await fetch('/api/auth', { credentials: 'same-origin' });
         const result = await readJsonResponse(response, 'Session restore');
         if (!response.ok) {
           throw new Error(result.error || 'Could not restore your sign-in session.');
@@ -526,7 +526,7 @@ export default function TradeNexusIndia() {
         }
         const response = await fetch(
           `/api/trades?userId=${encodeURIComponent(user)}`,
-          { signal: controller.signal }
+          { credentials: 'same-origin', signal: controller.signal }
         );
         let result = await readJsonResponse(response, 'Trade history');
         if (isTradeStorageUnconfigured(response, result)) {
@@ -1271,6 +1271,7 @@ export default function TradeNexusIndia() {
     try {
       const response = await fetch('/api/auth', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           action: authAction,
@@ -1284,6 +1285,19 @@ export default function TradeNexusIndia() {
       }
       if (!result.account || typeof result.account.identifier !== 'string') {
         throw new Error('Sign in returned an invalid account.');
+      }
+
+      const sessionResponse = await fetch('/api/auth', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const sessionResult = await readJsonResponse(sessionResponse, 'Session verification');
+      if (
+        !sessionResponse.ok ||
+        !sessionResult.account ||
+        sessionResult.account.identifier !== result.account.identifier
+      ) {
+        throw new Error('Sign-in succeeded, but the session could not be verified. Please check that cookies are enabled and sign in again.');
       }
 
       localStorage.setItem('tradeNexusUser', result.account.identifier);
@@ -1305,10 +1319,12 @@ export default function TradeNexusIndia() {
   };
 
   const handleLogout = async () => {
+    setAuthError(null);
     if (user !== GUEST_USER) {
       try {
         const response = await fetch('/api/auth', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ action: 'logout' }),
         });
@@ -1318,6 +1334,7 @@ export default function TradeNexusIndia() {
         }
       } catch (error) {
         setAuthError(error.message || 'Could not sign out.');
+        return;
       }
     }
 
@@ -1501,6 +1518,7 @@ export default function TradeNexusIndia() {
       if (user !== GUEST_USER) {
         response = await fetch('/api/trade', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             stockName: stock.symbol,
@@ -2006,6 +2024,7 @@ export default function TradeNexusIndia() {
             </button>
           </div>
         </header>
+        {authError && <p className="login-error" role="alert">{authError}</p>}
 
         <PageComponent>
         {activePage === 'dashboard' && (

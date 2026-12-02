@@ -1,3 +1,22 @@
+export function createRequestUrl(request) {
+  const headers = request.headers || {};
+  const host = headers.host || 'localhost';
+  const forwardedProtocol = Array.isArray(headers['x-forwarded-proto'])
+    ? headers['x-forwarded-proto'][0]
+    : headers['x-forwarded-proto'];
+  const protocol = typeof forwardedProtocol === 'string'
+    ? forwardedProtocol.split(',')[0].trim().toLowerCase()
+    : '';
+  const localHost = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$/i.test(host);
+  const scheme = protocol === 'http' || protocol === 'https'
+    ? protocol
+    : request.socket && request.socket.encrypted || !localHost
+      ? 'https'
+      : 'http';
+
+  return new URL(request.url || '/', `${scheme}://${host}`);
+}
+
 export function createServerlessHandler(apiHandler) {
   return async function serverlessHandler(request, response) {
     try {
@@ -9,7 +28,7 @@ export function createServerlessHandler(apiHandler) {
         }
       });
 
-      const url = new URL(request.url || '/', `https://${request.headers.host || 'localhost'}`);
+      const url = createRequestUrl(request);
       let body;
       if (method !== 'GET' && method !== 'HEAD') {
         if (request.body !== undefined) {

@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import handleAuthRequest from '../server/auth.mjs';
 import { getDatabasePool, DatabaseConfigurationError } from '../server/database.mjs';
-import { createServerlessHandler } from '../api/_serverless-handler.js';
+import authHandler from '../api/auth.js';
+import tradeHandler from '../api/trade.js';
 
 const mysqlVariables = [
   'MYSQL_HOST',
@@ -102,7 +103,7 @@ test('invalid MySQL port is rejected as configuration without opening a connecti
   }
 });
 
-test('Vercel request adapter forwards parsed JSON bodies and response cookies', async () => {
+test('Vercel auth function forwards parsed JSON bodies and response cookies', async () => {
   await withoutMysqlConfiguration(async () => {
     const request = {
       method: 'POST',
@@ -120,10 +121,124 @@ test('Vercel request adapter forwards parsed JSON bodies and response cookies', 
       },
     };
 
-    await createServerlessHandler(handleAuthRequest)(request, response);
+    await authHandler(request, response);
 
     assert.equal(response.statusCode, 200);
     assert.deepEqual(JSON.parse(response.body), { success: true });
     assert.match(response.headers['set-cookie'], /Max-Age=0/);
+  });
+});
+
+test('Vercel auth cookies follow the forwarded request protocol', async () => {
+  await withoutMysqlConfiguration(async () => {
+    const makeRequest = (protocol) => ({
+      method: 'POST',
+      url: '/api/auth',
+      headers: {
+        host: 'app.test',
+        'x-forwarded-proto': protocol,
+        'content-type': 'application/json',
+      },
+      body: { action: 'logout' },
+    });
+    const invoke = async (request) => {
+      const response = {
+        headers: {},
+        setHeader(name, value) {
+          this.headers[name] = value;
+        },
+        end(body) {
+          this.body = body;
+        },
+      };
+      await authHandler(request, response);
+      return response;
+    };
+
+    const httpResponse = await invoke(makeRequest('http'));
+    const httpsResponse = await invoke(makeRequest('https'));
+
+    assert.doesNotMatch(httpResponse.headers['set-cookie'], /; Secure/);
+    assert.match(httpsResponse.headers['set-cookie'], /; Secure/);
+  });
+});
+
+test('Vercel auth endpoint returns JSON for direct session restore requests', async () => {
+  await withoutMysqlConfiguration(async () => {
+    const request = {
+      method: 'GET',
+      url: '/api/auth',
+      headers: { host: 'app.test' },
+    };
+    const response = {
+      headers: {},
+      setHeader(name, value) {
+        this.headers[name] = value;
+      },
+      end(body) {
+        this.body = body;
+      },
+    };
+
+    await authHandler(request, response);
+
+    assert.equal(response.statusCode, 200);
+    assert.match(response.headers['content-type'], /application\/json/);
+    assert.deepEqual(JSON.parse(response.body), { account: null });
+  });
+});
+
+test('Vercel trade adapter forwards the session cookie to authentication', async () => {
+  await withoutMysqlConfiguration(async () => {
+    const request = {
+      method: 'POST',
+      url: '/api/trade',
+      headers: {
+        host: 'app.test',
+        cookie: 'trade_nexus_session=test-token',
+        'content-type': 'application/json',
+      },
+      body: {},
+    };
+    const response = {
+      headers: {},
+      setHeader(name, value) {
+        this.headers[name] = value;
+      },
+      end(body) {
+        this.body = body;
+      },
+    };
+
+    await tradeHandler(request, response);
+
+    assert.equal(response.statusCode, 503);
+    assert.equal(JSON.parse(response.body).code, 'STORAGE_NOT_CONFIGURED');
+  });
+});
+
+test('Vercel trade endpoint rejects requests without the session cookie as JSON', async () => {
+  await withoutMysqlConfiguration(async () => {
+    const request = {
+      method: 'POST',
+      url: '/api/trade',
+      headers: { host: 'app.test', 'content-type': 'application/json' },
+      body: {},
+    };
+    const response = {
+      headers: {},
+      setHeader(name, value) {
+        this.headers[name] = value;
+      },
+      end(body) {
+        this.body = body;
+      },
+    };
+
+    await tradeHandler(request, response);
+
+    assert.equal(response.statusCode, 401);
+    assert.match(response.headers['content-type'], /application\/json/);
+    assert.equal(JSON.parse(response.body).code, 'AUTH_REQUIRED');
   });
 });

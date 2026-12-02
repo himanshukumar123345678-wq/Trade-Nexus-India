@@ -1,4 +1,5 @@
 import handleTradesRequest from '../server/trades.mjs';
+import { createRequestUrl } from './_serverless-handler.js';
 
 async function readRequestBody(request) {
   if (request.body !== undefined) {
@@ -24,7 +25,7 @@ export default async function tradeHandler(request, response) {
       }
     });
 
-    const url = new URL(request.url || '/', `https://${request.headers.host || 'localhost'}`);
+    const url = createRequestUrl(request);
     const body = method === 'GET' || method === 'HEAD'
       ? undefined
       : await readRequestBody(request);

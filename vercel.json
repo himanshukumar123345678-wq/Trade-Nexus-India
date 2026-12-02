@@ -12,6 +12,6 @@
     { "source": "/stock/(.*)", "destination": "/" },
     { "source": "/stocks/(.*)", "destination": "/" },
     { "source": "/trade/(.*)", "destination": "/" },
-    { "source": "/(.*)", "destination": "/" }
+    { "source": "/:path((?!api/|api$).*)", "destination": "/" }
   ]
 }

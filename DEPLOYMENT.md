@@ -21,12 +21,13 @@ Import the repository into Vercel, use the included `vercel.json`, then open **P
 - `MYSQL_USER` — database user with permissions for the app schema
 - `MYSQL_PASSWORD` — that database user's password
 - `MYSQL_DATABASE` — database/schema name
+- `TWELVE_DATA_API_KEY` — server-side Twelve Data key used to validate trade execution prices
 
-Select the Vercel environments where the app should work (Production, Preview, and/or Development), save, and redeploy so the serverless functions receive the values. The database provider must permit connections from the deployed app. Apply the schema/migrations before testing account creation. Deep links are rewritten to the SPA entry point and `api/` files remain serverless functions.
+Select the Vercel environments where the app should work (Production, Preview, and/or Development), save, and redeploy so the serverless functions receive the values. The database provider must permit connections from the deployed app. Apply the schema/migrations before testing account creation. Deep links are rewritten to the SPA entry point; `/api/*` bypasses that fallback and is handled only by serverless functions.
 
 ## Netlify
 
-The included `netlify.toml` and `public/_redirects` route account API paths to Netlify Functions and deep links to the SPA. Add the same MySQL environment variables to the Netlify site before deploying.
+The included `netlify.toml` and `public/_redirects` route account API paths to Netlify Functions and deep links to the SPA. Add the same MySQL environment variables and `TWELVE_DATA_API_KEY` to the Netlify site before deploying.
 
 ## Local checks
 
