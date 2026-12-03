@@ -112,6 +112,7 @@ export default defineConfig(({ mode }) => {
     'MYSQL_USER',
     'MYSQL_PASSWORD',
     'MYSQL_DATABASE',
+    'MARKETSTACK_API_KEY',
   ]) {
     if (!process.env[name] && env[name]) {
       process.env[name] = env[name];
