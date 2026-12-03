@@ -1,4 +1,3 @@
-import'dotenv/config';
 export function createRequestUrl(request) {
   const headers = request.headers || {};
   const host = headers.host || 'localhost';
