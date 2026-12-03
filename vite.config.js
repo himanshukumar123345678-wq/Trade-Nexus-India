@@ -1,5 +1,6 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
+import handleAuthRequest from './server/auth.mjs';
 
 const yahooFinanceProxy = {
   '/api/yahoo/search': {
@@ -22,6 +23,52 @@ const yahooFinanceProxy = {
       ),
   },
 };
+
+function localAuthApi() {
+  const respond = (request, response, next) => {
+    const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+    if (url.pathname !== '/api/auth') {
+      next();
+      return;
+    }
+
+    const run = async () => {
+      const headers = new Headers();
+      Object.entries(request.headers).forEach(([name, value]) => {
+        if (value !== undefined) {
+          headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+        }
+      });
+
+      const bodyChunks = [];
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        for await (const chunk of request) bodyChunks.push(chunk);
+      }
+
+      const webRequest = new Request(url, {
+        method: request.method,
+        headers,
+        body: bodyChunks.length ? Buffer.concat(bodyChunks) : undefined,
+      });
+      const result = await handleAuthRequest(webRequest);
+      response.statusCode = result.status;
+      result.headers.forEach((value, name) => response.setHeader(name, value));
+      response.end(await result.text());
+    };
+
+    run().catch(next);
+  };
+
+  return {
+    name: 'local-auth-api',
+    configureServer(server) {
+      server.middlewares.use(respond);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(respond);
+    },
+  };
+}
 
 function localTradeStorageFallback() {
   const respond = (request, response, next) => {
@@ -57,23 +104,38 @@ function localTradeStorageFallback() {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), localTradeStorageFallback()],
-  server: {
-    host: '0.0.0.0',
-    port: 5173,
-    strictPort: true,
-    allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
-    watch: {
-      ignored: ['**/public/TradeNexus-India.apk'],
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  for (const name of [
+    'MYSQL_HOST',
+    'MYSQL_PORT',
+    'MYSQL_USER',
+    'MYSQL_PASSWORD',
+    'MYSQL_DATABASE',
+  ]) {
+    if (!process.env[name] && env[name]) {
+      process.env[name] = env[name];
+    }
+  }
+
+  return {
+    plugins: [react(), localAuthApi(), localTradeStorageFallback()],
+    server: {
+      host: '0.0.0.0',
+      port: 5173,
+      strictPort: true,
+      allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
+      watch: {
+        ignored: ['**/public/TradeNexus-India.apk'],
+      },
+      proxy: yahooFinanceProxy,
     },
-    proxy: yahooFinanceProxy,
-  },
-  preview: {
-    host: '0.0.0.0',
-    port: 4173,
-    strictPort: true,
-    allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
-    proxy: yahooFinanceProxy,
-  },
+    preview: {
+      host: '0.0.0.0',
+      port: 4173,
+      strictPort: true,
+      allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
+      proxy: yahooFinanceProxy,
+    },
+  };
 });
