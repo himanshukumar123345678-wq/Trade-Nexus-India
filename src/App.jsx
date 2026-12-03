@@ -1491,9 +1491,9 @@ export default function TradeNexusIndia() {
     triggerPrice = null,
     pendingOrderId = null,
   }) => {
-    const executionPrice = Number(stock.price);
-    const total = executionPrice * qty;
-    const charges = calculateTradeCharges(side, total);
+    let executionPrice = Number(stock.price);
+    let total = executionPrice * qty;
+    let charges = calculateTradeCharges(side, total);
     let tradePnl = 0;
 
     if (side === 'BUY') {
@@ -1528,6 +1528,15 @@ export default function TradeNexusIndia() {
           }),
         });
         result = await readJsonResponse(response, 'Trade save');
+        const serverPrice = Number(result.price);
+        if (response.ok && Number.isFinite(serverPrice) && serverPrice > 0) {
+          executionPrice = serverPrice;
+          total = executionPrice * qty;
+          charges = calculateTradeCharges(side, total);
+          if (side === 'SELL') {
+            tradePnl = (executionPrice - holdings[stock.symbol].avgPrice) * qty;
+          }
+        }
       }
 
       if (
@@ -1547,6 +1556,8 @@ export default function TradeNexusIndia() {
           limit_price: limitPrice,
           trigger_price: triggerPrice,
           trade_date: new Date().toISOString(),
+          source: 'Simulated local paper-trading price',
+          simulated: true,
         };
         localStorage.setItem(
           getLocalTradesKey(user),
@@ -1615,6 +1626,8 @@ export default function TradeNexusIndia() {
         pnl: tradePnl,
         total,
         charges: charges.totalCharges,
+        simulated: Boolean(result.simulated),
+        priceSource: result.source || null,
         orderType,
         time: new Date(result.trade_date).toLocaleString(),
       };
@@ -3736,6 +3749,9 @@ export default function TradeNexusIndia() {
               {success.pending
                 ? <p className="success-total">Trigger ₹{(success.limitPrice || success.triggerPrice).toFixed(2)}</p>
                 : <p className="success-total">₹{success.total.toFixed(2)}{Number.isFinite(success.charges) ? ` · Charges ₹${success.charges.toFixed(2)}` : ''}</p>}
+              {success.simulated && (
+                <p className="success-details">{success.priceSource || 'Simulated paper-trading price'}</p>
+              )}
 
               <button className="success-done-button" onClick={() => setSuccess(null)}>
                 Done

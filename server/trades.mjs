@@ -8,7 +8,7 @@ import {
   jsonResponse,
 } from './database.mjs';
 import { calculateHoldings, validatePaperOrder } from './portfolio.mjs';
-import { getTwelveDataQuote, MarketDataError } from './twelvedata.mjs';
+import { getMarketstackQuote, MarketstackError } from './marketstack.mjs';
 
 async function getAccount(request) {
   try {
@@ -60,13 +60,13 @@ export default async function handleTradesRequest(request) {
 
   let quote;
   try {
-    quote = await getTwelveDataQuote(body.stockName);
+    quote = await getMarketstackQuote(body.stockName, body.price);
   } catch (error) {
-    if (error instanceof MarketDataError) {
+    if (error instanceof MarketstackError) {
       return jsonResponse(error.status, { error: error.message, code: error.code });
     }
-    console.error('Could not validate current market price:', error);
-    return jsonResponse(502, { error: 'Could not verify the current market price.' });
+    console.error('Could not prepare simulated trade price:', error);
+    return jsonResponse(502, { error: 'Could not prepare the simulated trade price.' });
   }
 
   const connection = await pool.getConnection();
@@ -119,6 +119,9 @@ export default async function handleTradesRequest(request) {
       cash: nextCash,
       source: quote.source,
       quoteTimestamp: quote.timestamp,
+      referencePrice: quote.referencePrice,
+      simulated: quote.simulated,
+      simulationReason: quote.simulationReason,
     });
   } catch (error) {
     await connection.rollback();
