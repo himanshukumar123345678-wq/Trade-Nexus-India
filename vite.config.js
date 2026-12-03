@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import handleAuthRequest from './server/auth.mjs';
 
@@ -104,23 +104,38 @@ function localTradeStorageFallback() {
   };
 }
 
-export default defineConfig({
-  plugins: [react(), localAuthApi(), localTradeStorageFallback()],
-  server: {
-    host: '0.0.0.0',
-    port: 5173,
-    strictPort: true,
-    allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
-    watch: {
-      ignored: ['**/public/TradeNexus-India.apk'],
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  for (const name of [
+    'MYSQL_HOST',
+    'MYSQL_PORT',
+    'MYSQL_USER',
+    'MYSQL_PASSWORD',
+    'MYSQL_DATABASE',
+  ]) {
+    if (!process.env[name] && env[name]) {
+      process.env[name] = env[name];
+    }
+  }
+
+  return {
+    plugins: [react(), localAuthApi(), localTradeStorageFallback()],
+    server: {
+      host: '0.0.0.0',
+      port: 5173,
+      strictPort: true,
+      allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
+      watch: {
+        ignored: ['**/public/TradeNexus-India.apk'],
+      },
+      proxy: yahooFinanceProxy,
     },
-    proxy: yahooFinanceProxy,
-  },
-  preview: {
-    host: '0.0.0.0',
-    port: 4173,
-    strictPort: true,
-    allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
-    proxy: yahooFinanceProxy,
-  },
+    preview: {
+      host: '0.0.0.0',
+      port: 4173,
+      strictPort: true,
+      allowedHosts: ['localhost', '127.0.0.1', '0.0.0.0', '.loca.lt'],
+      proxy: yahooFinanceProxy,
+    },
+  };
 });

@@ -8,14 +8,12 @@ export class DatabaseConfigurationError extends Error {
     this.name = 'DatabaseConfigurationError';
   }
 }
-
 export function getDatabasePool() {
   const host = process.env.MYSQL_HOST || process.env.mysql_host;
   const user = process.env.MYSQL_USER || process.env.mysql_user;
   const password = process.env.MYSQL_PASSWORD || process.env.mysql_password;
   const database = process.env.MYSQL_DATABASE || process.env.mysql_database;
   const port = process.env.MYSQL_PORT || process.env.mysql_port;
-
   if (!host || !user || !password || !database) {
     throw new DatabaseConfigurationError();
   }
