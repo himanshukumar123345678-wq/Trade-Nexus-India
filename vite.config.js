@@ -2,6 +2,22 @@ import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import handleAuthRequest from './server/auth.mjs';
 
+function yahooPathRewrite(upstreamPath) {
+  return (path) => {
+    const requestUrl = new URL(path, 'http://localhost');
+    const symbol = requestUrl.searchParams.get('symbol');
+    if (symbol) {
+      requestUrl.pathname = `${upstreamPath}/${encodeURIComponent(symbol)}`;
+      requestUrl.searchParams.delete('symbol');
+      return `${requestUrl.pathname}${requestUrl.search}`;
+    }
+    return requestUrl.pathname.replace(
+      /^\/api\/yahoo\/(?:chart|fundamentals)/,
+      upstreamPath
+    ) + requestUrl.search;
+  };
+}
+
 const yahooFinanceProxy = {
   '/api/yahoo/search': {
     target: 'https://query1.finance.yahoo.com',
@@ -11,16 +27,12 @@ const yahooFinanceProxy = {
   '/api/yahoo/chart': {
     target: 'https://query1.finance.yahoo.com',
     changeOrigin: true,
-    rewrite: (path) => path.replace(/^\/api\/yahoo\/chart/, '/v8/finance/chart'),
+    rewrite: yahooPathRewrite('/v8/finance/chart'),
   },
   '/api/yahoo/fundamentals': {
     target: 'https://query1.finance.yahoo.com',
     changeOrigin: true,
-    rewrite: (path) =>
-      path.replace(
-        /^\/api\/yahoo\/fundamentals/,
-        '/ws/fundamentals-timeseries/v1/finance/timeseries'
-      ),
+    rewrite: yahooPathRewrite('/ws/fundamentals-timeseries/v1/finance/timeseries'),
   },
 };
 

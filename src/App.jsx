@@ -916,7 +916,7 @@ export default function TradeNexusIndia() {
       setShareDetails(null);
       try {
         const response = await fetch(
-          `/api/yahoo/chart/${encodeURIComponent(selectedShare.symbol)}?range=${shareChartRange}&interval=${intervalByRange[shareChartRange]}`,
+          `/api/yahoo/chart?symbol=${encodeURIComponent(selectedShare.symbol)}&range=${shareChartRange}&interval=${intervalByRange[shareChartRange]}`,
           { signal: controller.signal }
         );
         if (!response.ok) {
@@ -976,7 +976,7 @@ export default function TradeNexusIndia() {
       setMarketCapStatus('loading');
       try {
         const response = await fetch(
-          `/api/yahoo/fundamentals/${encodeURIComponent(selectedShare.symbol)}?type=trailingMarketCap&merge=false&period1=${currentTime - 2 * 365 * 24 * 60 * 60}&period2=${currentTime + 24 * 60 * 60}`,
+          `/api/yahoo/fundamentals?symbol=${encodeURIComponent(selectedShare.symbol)}&type=trailingMarketCap&merge=false&period1=${currentTime - 2 * 365 * 24 * 60 * 60}&period2=${currentTime + 24 * 60 * 60}`,
           { signal: controller.signal }
         );
         if (!response.ok) {
