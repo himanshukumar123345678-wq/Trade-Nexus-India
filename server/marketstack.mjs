@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { resolveIndianStockIdentity } from '../shared/stock-identity.mjs';
+import { readYahooQuote } from '../shared/yahoo-quote.mjs';
 
 const API_URL = 'https://api.marketstack.com/v1/';
 const MARKETSTACK_ERROR_STATUS = 503;
@@ -21,24 +23,32 @@ export class MarketstackError extends Error {
 }
 
 export function parseIndianSymbol(value) {
-  const symbol = typeof value === 'string' ? value.trim().toUpperCase() : '';
-  const match = symbol.match(/^(.*?)(?:\.(NS|BO|XNSE|XBOM))?$/);
-  const requestedTicker = match?.[1] || '';
-  const ticker = SYMBOL_ALIASES.get(requestedTicker) || requestedTicker;
-  if (!/^[A-Z0-9&._-]{1,32}$/.test(ticker)) {
-    throw new MarketstackError('Choose a valid NSE or BSE stock symbol.', 400, 'INVALID_SYMBOL');
+  const symbol = typeof value === 'string'
+    ? value.trim().toUpperCase()
+    : value;
+  const alias = typeof symbol === 'string'
+    ? SYMBOL_ALIASES.get(symbol) || symbol
+    : symbol;
+  let identity;
+  try {
+    identity = resolveIndianStockIdentity(alias);
+  } catch (error) {
+    throw new MarketstackError(
+      error.message || 'Choose a valid NSE or BSE stock symbol.',
+      400,
+      'INVALID_SYMBOL'
+    );
   }
-
-  const requestedExchange = match?.[2];
-  const exchangeMic = requestedExchange === 'BO' || requestedExchange === 'XBOM'
-    ? 'XBOM'
-    : 'XNSE';
+  const exchangeMic = identity.exchange === 'BSE' ? 'XBOM' : 'XNSE';
   return {
-    ticker,
+    ticker: identity.marketstackSymbol.slice(0, -exchangeMic.length - 1),
     exchangeMic,
-    exchange: exchangeMic === 'XBOM' ? 'BSE' : 'NSE',
-    marketstackSymbol: `${ticker}.${exchangeMic}`,
-    symbol: `${ticker}.${exchangeMic === 'XBOM' ? 'BO' : 'NS'}`,
+    exchange: identity.exchange,
+    marketstackSymbol: identity.marketstackSymbol,
+    symbol: identity.symbol,
+    providerSymbol: identity.providerSymbol,
+    isin: identity.isin,
+    instrumentId: identity.instrumentId,
   };
 }
 
@@ -49,40 +59,22 @@ function normalizePositivePrice(value) {
     : null;
 }
 
-function simulatePrice(basePrice, symbol) {
-  const minute = Math.floor(Date.now() / 60000);
-  let hash = 2166136261;
-  for (const character of `${symbol}:${minute}`) {
-    hash = Math.imul(hash ^ character.charCodeAt(0), 16777619) >>> 0;
-  }
-  const movement = (hash / 0xffffffff - 1) * 0.001;
-  return Number(Math.max(0.01, basePrice * (1 + movement)).toFixed(2));
-}
-
-function simulatedQuote(parsedSymbol, price, reason, referencePrice = null, timestamp = null) {
-  const source = reason === 'marketstack_eod'
-    ? 'Simulated price (Marketstack EOD reference)'
-    : reason === 'marketstack_rate_limit'
-      ? 'Simulated price (Marketstack rate limit)'
-      : 'Simulated paper-trading price';
+function paperQuote(parsedSymbol, price, source, timestamp = null) {
   return {
     symbol: parsedSymbol.symbol,
-    marketstackSymbol: parsedSymbol.marketstackSymbol,
     exchange: parsedSymbol.exchange,
+    isin: parsedSymbol.isin,
+    instrumentId: parsedSymbol.instrumentId,
+    providerSymbol: parsedSymbol.providerSymbol,
+    marketstackSymbol: parsedSymbol.marketstackSymbol,
     price,
-    referencePrice,
+    referencePrice: price,
+    quoteTimestamp: timestamp,
     timestamp,
     source,
     simulated: true,
-    simulationReason: reason,
+    simulationReason: 'paper_trade',
   };
-}
-
-function isRateLimit(response, payload) {
-  const error = payload?.error;
-  const code = String(error?.code || payload?.code || '');
-  const message = String(error?.message || payload?.message || '');
-  return response.status === 429 || /rate.?limit|usage.?limit|quota/i.test(`${code} ${message}`);
 }
 
 function providerError(response, payload) {
@@ -95,7 +87,15 @@ function providerError(response, payload) {
   );
 }
 
-export async function getMarketstackQuote(value, fallbackPrice) {
+function marketstackQuoteTime(value) {
+  if (typeof value !== 'string') return null;
+  const date = value.slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const timestamp = new Date(`${date}T15:30:00+05:30`).getTime();
+  return Number.isFinite(timestamp) ? Math.floor(timestamp / 1000) : null;
+}
+
+export async function getMarketstackQuote(value) {
   const parsedSymbol = parseIndianSymbol(value);
   const apiKey = process.env.MARKETSTACK_API_KEY?.trim();
   if (!apiKey) {
@@ -130,21 +130,6 @@ export async function getMarketstackQuote(value, fallbackPrice) {
   }
 
   if (!response.ok || payload?.error || payload?.code) {
-    if (isRateLimit(response, payload)) {
-      const basePrice = normalizePositivePrice(fallbackPrice);
-      if (basePrice === null) {
-        throw new MarketstackError(
-          'Marketstack is rate-limited and no valid simulated price was supplied.',
-          MARKETSTACK_ERROR_STATUS,
-          'MARKETSTACK_RATE_LIMITED'
-        );
-      }
-      return simulatedQuote(
-        parsedSymbol,
-        simulatePrice(basePrice, parsedSymbol.marketstackSymbol),
-        'marketstack_rate_limit'
-      );
-    }
     throw providerError(response, payload);
   }
 
@@ -156,20 +141,97 @@ export async function getMarketstackQuote(value, fallbackPrice) {
       || (symbol === parsedSymbol.ticker && exchange === parsedSymbol.exchangeMic);
   });
   const referencePrice = normalizePositivePrice(row?.close ?? row?.last);
-  if (referencePrice === null) {
+  const timestamp = marketstackQuoteTime(row?.date);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (
+    referencePrice === null ||
+    !timestamp ||
+    timestamp > nowSeconds + 300 ||
+    nowSeconds - timestamp > 24 * 60 * 60
+  ) {
     throw new MarketstackError(
-      'Marketstack returned no valid end-of-day price for this symbol.',
+      'Marketstack returned no current, valid end-of-day quote for this symbol.',
       502,
-      'MARKETSTACK_NO_DATA'
+      'MARKETSTACK_NO_CURRENT_DATA'
     );
   }
 
-  const appPrice = normalizePositivePrice(fallbackPrice);
-  return simulatedQuote(
-    parsedSymbol,
-    simulatePrice(appPrice ?? referencePrice, parsedSymbol.marketstackSymbol),
-    'marketstack_eod',
-    referencePrice,
-    typeof row.date === 'string' ? row.date : null
+  return paperQuote(parsedSymbol, referencePrice, 'Marketstack end-of-day quote', timestamp);
+}
+
+export async function getYahooFinanceQuote(value) {
+  const parsedSymbol = parseIndianSymbol(value);
+  const url = new URL(
+    `/v8/finance/chart/${encodeURIComponent(parsedSymbol.providerSymbol)}`,
+    'https://query1.finance.yahoo.com'
   );
+  url.searchParams.set('range', '1d');
+  url.searchParams.set('interval', '1m');
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        accept: 'application/json',
+        'user-agent': 'Mozilla/5.0 TradeNexusIndia/1.0',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    throw new MarketstackError('Yahoo Finance could not be reached for a current quote.', 502, 'YAHOO_UNAVAILABLE');
+  }
+  if (!response.ok) {
+    throw new MarketstackError(
+      `Yahoo Finance could not provide a quote (HTTP ${response.status}).`,
+      502,
+      'YAHOO_PROVIDER_ERROR'
+    );
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new MarketstackError('Yahoo Finance returned an invalid quote response.', 502, 'YAHOO_INVALID_RESPONSE');
+  }
+
+  let quote;
+  try {
+    quote = readYahooQuote(payload, parsedSymbol);
+  } catch (error) {
+    throw new MarketstackError(
+      error.message || 'Yahoo Finance did not return a valid quote.',
+      502,
+      'YAHOO_NO_VALID_QUOTE'
+    );
+  }
+  return {
+    ...paperQuote(
+      parsedSymbol,
+      quote.price,
+      'Yahoo Finance current quote',
+      quote.quoteTimestamp
+    ),
+    referencePrice: quote.price,
+  };
+}
+
+export async function getPaperTradeQuote(value) {
+  const parsedSymbol = parseIndianSymbol(value);
+  try {
+    return await getMarketstackQuote(parsedSymbol.symbol);
+  } catch (marketstackError) {
+    if (!(marketstackError instanceof MarketstackError)) throw marketstackError;
+    console.warn('Marketstack quote failed; checking Yahoo Finance fallback.', {
+      code: marketstackError.code,
+      symbol: parsedSymbol.symbol,
+    });
+  }
+
+  return getYahooFinanceQuote({
+    symbol: parsedSymbol.symbol,
+    exchange: parsedSymbol.exchange,
+    isin: parsedSymbol.isin,
+    instrumentId: parsedSymbol.instrumentId,
+    providerSymbol: parsedSymbol.providerSymbol,
+  });
 }

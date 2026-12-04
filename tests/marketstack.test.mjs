@@ -2,14 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   getMarketstackQuote,
+  getPaperTradeQuote,
   MarketstackError,
   parseIndianSymbol,
 } from '../server/marketstack.mjs';
 
 const originalApiKey = process.env.MARKETSTACK_API_KEY;
 const originalFetch = globalThis.fetch;
+const originalDateNow = Date.now;
 
-function withMarketstack(apiKey, fetchImplementation, run) {
+function withProviders(apiKey, fetchImplementation, run) {
   if (apiKey === undefined) delete process.env.MARKETSTACK_API_KEY;
   else process.env.MARKETSTACK_API_KEY = apiKey;
   globalThis.fetch = fetchImplementation;
@@ -19,10 +21,31 @@ function withMarketstack(apiKey, fetchImplementation, run) {
       if (originalApiKey === undefined) delete process.env.MARKETSTACK_API_KEY;
       else process.env.MARKETSTACK_API_KEY = originalApiKey;
       globalThis.fetch = originalFetch;
+      Date.now = originalDateNow;
     });
 }
 
-test('maps NSE and BSE app symbols to Marketstack exchange suffixes', () => {
+function currentYahooPayload(symbol, exchange, price, timestamp = Math.floor(Date.now() / 1000)) {
+  return {
+    chart: {
+      result: [{
+        meta: {
+          symbol,
+          exchangeName: exchange === 'BSE' ? 'BSE' : 'NSI',
+          fullExchangeName: exchange,
+          currency: 'INR',
+          regularMarketPrice: price,
+          regularMarketTime: timestamp,
+        },
+        timestamp: [timestamp],
+        indicators: { quote: [{ close: [price] }] },
+      }],
+      error: null,
+    },
+  };
+}
+
+test('maps NSE and BSE identities to exchange-specific Marketstack symbols', () => {
   const mappings = [
     ['RELIANCE.NS', 'RELIANCE.XNSE'],
     ['TCS.XNSE', 'TCS.XNSE'],
@@ -30,6 +53,9 @@ test('maps NSE and BSE app symbols to Marketstack exchange suffixes', () => {
     ['HDFCBANK.NS', 'HDFCBANK.XNSE'],
     ['ICICIBANK.NS', 'ICICIBANK.XNSE'],
     ['RELIANCE.BO', 'RELIANCE.XBOM'],
+    ['JPL.NS', 'JPL.XNSE'],
+    ['JPL.BO', '545004.XBOM'],
+    ['545004.BO', '545004.XBOM'],
     ['ASTRA MICROWAVE PRODUCTS', 'ASTRAMICRO.XNSE'],
     ['ESTER INDUSTRIES', 'ESTER.XNSE'],
   ];
@@ -39,8 +65,10 @@ test('maps NSE and BSE app symbols to Marketstack exchange suffixes', () => {
   }
 });
 
-test('uses the app paper price when Marketstack returns delayed EOD data', async () => {
-  await withMarketstack('test-marketstack-key', async (input) => {
+test('uses the exact Marketstack EOD quote without synthesizing a price', async () => {
+  const now = Date.parse('2026-12-04T10:10:00.000Z');
+  Date.now = () => now;
+  await withProviders('test-marketstack-key', async (input) => {
     const url = new URL(input);
     assert.equal(url.pathname, '/v1/eod/latest');
     assert.equal(url.searchParams.get('symbols'), 'RELIANCE.XNSE');
@@ -50,65 +78,98 @@ test('uses the app paper price when Marketstack returns delayed EOD data', async
         symbol: 'RELIANCE',
         exchange: 'XNSE',
         close: 1398.25,
-        date: '2026-12-02T00:00:00+0000',
+        date: '2026-12-04T00:00:00+0000',
       }],
     }), { status: 200 });
   }, async () => {
-    const quote = await getMarketstackQuote('RELIANCE.NS', 1401.75);
+    const quote = await getMarketstackQuote('RELIANCE.NS');
     assert.equal(quote.symbol, 'RELIANCE.NS');
-    assert.ok(quote.price <= 1401.75);
-    assert.ok(quote.price > 1400.34);
+    assert.equal(quote.price, 1398.25);
     assert.equal(quote.referencePrice, 1398.25);
+    assert.equal(quote.exchange, 'NSE');
     assert.equal(quote.simulated, true);
-    assert.equal(quote.simulationReason, 'marketstack_eod');
-    assert.match(quote.source, /EOD reference/);
+    assert.match(quote.source, /Marketstack end-of-day quote/);
   });
 });
 
-test('uses a simulated app price when Marketstack reports a rate limit', async () => {
-  await withMarketstack('test-marketstack-key', async () =>
-    new Response(JSON.stringify({
-      error: { code: 'usage_limit_reached', message: 'Usage limit reached.' },
-    }), { status: 429 }), async () => {
-    const quote = await getMarketstackQuote('TCS.XNSE', 3456.78);
-    assert.ok(quote.price <= 3456.78);
-    assert.ok(quote.price >= 3453.32);
-    assert.equal(quote.simulated, true);
-    assert.equal(quote.simulationReason, 'marketstack_rate_limit');
-    assert.match(quote.source, /rate limit/);
+test('falls back to the exchange-matched Yahoo quote when Marketstack does not list JPL', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const calls = [];
+  await withProviders('test-marketstack-key', async (input) => {
+    const url = new URL(input);
+    calls.push(url);
+    if (url.hostname === 'api.marketstack.com') {
+      assert.equal(url.searchParams.get('symbols'), '545004.XBOM');
+      return new Response(JSON.stringify({
+        error: {
+          code: 'no_valid_symbols_provided',
+          message: 'No valid symbols provided.',
+        },
+      }), { status: 422 });
+    }
+
+    assert.equal(url.hostname, 'query1.finance.yahoo.com');
+    assert.equal(url.pathname, '/v8/finance/chart/JPL.BO');
+    assert.equal(url.searchParams.get('interval'), '1m');
+    return new Response(JSON.stringify(currentYahooPayload('JPL.BO', 'BSE', 1403.1, now)), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }, async () => {
+    const quote = await getPaperTradeQuote({
+      symbol: '545004.BO',
+      exchange: 'BSE',
+      isin: 'INE0BJO01010',
+      instrumentId: 'BSE:INE0BJO01010',
+      providerSymbol: 'JPL.BO',
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(quote.symbol, '545004.BO');
+    assert.equal(quote.providerSymbol, 'JPL.BO');
+    assert.equal(quote.exchange, 'BSE');
+    assert.equal(quote.isin, 'INE0BJO01010');
+    assert.equal(quote.price, 1403.1);
+    assert.equal(quote.source, 'Yahoo Finance current quote');
   });
 });
 
-test('uses the simulated price when Marketstack returns an unreadable rate-limit response', async () => {
-  await withMarketstack('test-marketstack-key', async () =>
-    new Response('rate limited', { status: 429 }), async () => {
-    const quote = await getMarketstackQuote('INFY.NS', 1700);
-    assert.equal(quote.simulated, true);
-    assert.equal(quote.simulationReason, 'marketstack_rate_limit');
+test('uses Yahoo Finance when Marketstack is not configured', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  await withProviders(undefined, async (input) => {
+    const url = new URL(input);
+    assert.equal(url.hostname, 'query1.finance.yahoo.com');
+    assert.equal(url.pathname, '/v8/finance/chart/JPL.NS');
+    return new Response(JSON.stringify(currentYahooPayload('JPL.NS', 'NSE', 1403, now)), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }, async () => {
+    const quote = await getPaperTradeQuote('JPL.NS');
+    assert.equal(quote.price, 1403);
+    assert.equal(quote.exchange, 'NSE');
+    assert.equal(quote.isin, 'INE0BJO01010');
   });
 });
 
-test('reports missing Marketstack configuration instead of hiding it with a fallback', async () => {
-  await withMarketstack(undefined, async () => {
-    throw new Error('fetch should not be called without an API key');
+test('does not place a quote when both providers fail validation', async () => {
+  await withProviders('test-marketstack-key', async (input) => {
+    const url = new URL(input);
+    if (url.hostname === 'api.marketstack.com') {
+      return new Response(JSON.stringify({
+        error: { code: 'no_valid_symbols_provided' },
+      }), { status: 422 });
+    }
+    return new Response(JSON.stringify(currentYahooPayload(
+      'JPL.BO',
+      'BSE',
+      1403.1,
+      Math.floor(Date.now() / 1000) - 25 * 60 * 60
+    )), { status: 200 });
   }, async () => {
     await assert.rejects(
-      getMarketstackQuote('INFY.NS', 100),
-      (error) => error instanceof MarketstackError
-        && error.code === 'MARKETSTACK_NOT_CONFIGURED'
-    );
-  });
-});
-
-test('does not use simulated prices for non-rate-limit provider errors', async () => {
-  await withMarketstack('test-marketstack-key', async () =>
-    new Response(JSON.stringify({
-      error: { code: 'invalid_access_key', message: 'Invalid access key.' },
-    }), { status: 401 }), async () => {
-    await assert.rejects(
-      getMarketstackQuote('INFY.NS', 100),
-      (error) => error instanceof MarketstackError
-        && error.code === 'MARKETSTACK_INVALID_ACCESS_KEY'
+      getPaperTradeQuote('JPL.BO'),
+      (error) => error instanceof MarketstackError &&
+        error.code === 'YAHOO_NO_VALID_QUOTE'
     );
   });
 });

@@ -1,9 +1,14 @@
+import { calculateCashAfterTrade, calculateTradeCharges } from '../shared/trade-math.mjs';
+import { resolveIndianStockIdentity } from '../shared/stock-identity.mjs';
+
+export { calculateCashAfterTrade, calculateTradeCharges };
+
 export function calculateHoldings(trades) {
   const holdings = {};
   let realizedPnL = 0;
 
   for (const trade of trades) {
-    const symbol = trade.stock_name;
+    const symbol = resolveIndianStockIdentity(trade.stock_name).symbol;
     const quantity = Number(trade.quantity);
     const price = Number(trade.price);
     if (!symbol || !Number.isSafeInteger(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) {
@@ -43,13 +48,18 @@ export function validatePaperOrder(order, cash, holdings) {
     throw new Error('Order details are invalid.');
   }
 
-  const symbol = typeof order.stockName === 'string' ? order.stockName.trim().toUpperCase() : '';
+  const requestedSymbol = typeof order.stockName === 'string'
+    ? order.stockName.trim().toUpperCase()
+    : '';
   const side = typeof order.type === 'string' ? order.type.trim().toUpperCase() : '';
   const quantity = Number(order.quantity);
   const price = Number(order.price);
 
-  if (!/^[A-Z0-9.^&=_-]{1,32}(?:\.(?:NS|BO))?$/.test(symbol)) {
-    throw new Error('Choose a valid NSE or BSE stock symbol.');
+  let symbol;
+  try {
+    symbol = resolveIndianStockIdentity(requestedSymbol).symbol;
+  } catch (error) {
+    throw new Error(error.message || 'Choose a valid NSE or BSE stock symbol.');
   }
   if (!['BUY', 'SELL'].includes(side)) {
     throw new Error('Choose BUY or SELL.');
@@ -66,12 +76,17 @@ export function validatePaperOrder(order, cash, holdings) {
   if (!Number.isSafeInteger(totalCents)) {
     throw new Error('Order value is too large.');
   }
-  if (side === 'BUY' && totalCents > Math.round(Number(cash) * 100)) {
+  const total = totalCents / 100;
+  const charges = calculateTradeCharges(side, total);
+  if (
+    side === 'BUY' &&
+    Math.round((total + charges.totalCharges) * 100) > Math.round(Number(cash) * 100)
+  ) {
     throw new Error('Insufficient virtual cash for this order.');
   }
   if (side === 'SELL' && (!holdings[symbol] || holdings[symbol].qty < quantity)) {
     throw new Error('You do not own enough shares to place this sell order.');
   }
 
-  return { symbol, side, quantity, price: priceCents / 100, total: totalCents / 100 };
+  return { symbol, side, quantity, price: priceCents / 100, total, charges };
 }
