@@ -8,6 +8,9 @@ import WatchlistPage from './pages/WatchlistPage';
 import OrdersPage from './pages/OrdersPage';
 import AnalyticsPage from './pages/AnalyticsPage';
 import SettingsPage from './pages/SettingsPage';
+import { resolveIndianStockIdentity } from '../shared/stock-identity.mjs';
+import { readYahooQuote } from '../shared/yahoo-quote.mjs';
+import { calculateTradeCharges } from '../shared/trade-math.mjs';
 
 const APP_PAGES = [
   { path: '/dashboard', id: 'dashboard', label: 'Dashboard', icon: '⌂' },
@@ -61,19 +64,9 @@ const getStockBrandMark = (symbol) => {
 
 const INITIAL_CASH = 100000;
 const GUEST_USER = 'Guest Trader';
-const roundCurrency = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
 const getPnlTone = (value) => value > 0 ? 'positive' : value < 0 ? 'negative' : 'neutral';
 const getPnlValueClass = (value) => value > 0 ? 'profit-value' : value < 0 ? 'loss-value' : 'neutral-value';
 
-const calculateTradeCharges = (side, total) => {
-  const brokerage = roundCurrency(Math.min(20, total * 0.0003));
-  const stt = roundCurrency(total * 0.001);
-  const gst = roundCurrency(brokerage * 0.18);
-  const stampDuty = side === 'BUY' ? roundCurrency(total * 0.00015) : 0;
-  const totalCharges = roundCurrency(brokerage + stt + gst + stampDuty);
-
-  return { brokerage, stt, gst, stampDuty, totalCharges };
-};
 const PNL_CHART_RANGES = {
   '1H': 60 * 60 * 1000,
   '1D': 24 * 60 * 60 * 1000,
@@ -125,7 +118,7 @@ const getLocalPortfolioKey = (user) => `tradeNexusPortfolio:v1:${user}`;
 const getLocalWatchlistKey = (user) => `tradeNexusWatchlist:v1:${user}`;
 const APK_PROMPT_HIDDEN_KEY = 'tradeNexusApkPromptHidden';
 const normalizeWatchlistSymbol = (symbol) =>
-  symbol.toUpperCase().replace(/\.(NS|BO)$/i, '');
+  resolveIndianStockIdentity(symbol).symbol;
 
 const getMarketStatus = (date = new Date()) => {
   const parts = new Intl.DateTimeFormat('en-IN', {
@@ -196,7 +189,7 @@ const restorePortfolio = (trades) => {
     const price = Number(trade.price);
     const total = quantity * price;
     const side = trade.transaction_type;
-    const symbol = trade.stock_name;
+    const symbol = resolveIndianStockIdentity(trade.stock_name).symbol;
     const charges =
       trade.charges && Number.isFinite(Number(trade.charges))
         ? Number(trade.charges)
@@ -353,6 +346,7 @@ export default function TradeNexusIndia() {
   const [selectedShare, setSelectedShare] = useState(null);
   const [shareDetails, setShareDetails] = useState(null);
   const [shareDetailsStatus, setShareDetailsStatus] = useState('idle');
+  const [selectedShareQuote, setSelectedShareQuote] = useState(null);
   const [marketCap, setMarketCap] = useState(null);
   const [marketCapStatus, setMarketCapStatus] = useState('idle');
   const [marketPrices, setMarketPrices] = useState({});
@@ -374,11 +368,12 @@ export default function TradeNexusIndia() {
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   const getAvailableSellQuantity = (symbol, excludedPendingOrderId = null) => {
-    const heldQuantity = holdings[symbol]?.qty ?? 0;
+    const normalizedSymbol = resolveIndianStockIdentity(symbol).symbol;
+    const heldQuantity = holdings[normalizedSymbol]?.qty ?? 0;
     const reservedQuantity = pendingOrders.reduce((total, order) => {
       if (
         order.side !== 'SELL' ||
-        order.stock.symbol !== symbol ||
+        resolveIndianStockIdentity(order.stock).symbol !== normalizedSymbol ||
         order.id === excludedPendingOrderId
       ) {
         return total;
@@ -873,6 +868,13 @@ export default function TradeNexusIndia() {
               quote.quoteType === 'EQUITY' &&
               /\.(NS|BO)$/i.test(quote.symbol || '')
           )
+          .map((quote) => ({
+            ...quote,
+            ...resolveIndianStockIdentity({
+              ...quote,
+              symbol: quote.symbol,
+            }),
+          }))
           .filter(
             (quote, index, entries) =>
               entries.findIndex((entry) => entry.symbol === quote.symbol) === index
@@ -916,7 +918,7 @@ export default function TradeNexusIndia() {
       setShareDetails(null);
       try {
         const response = await fetch(
-          `/api/yahoo/chart/${encodeURIComponent(selectedShare.symbol)}?range=${shareChartRange}&interval=${intervalByRange[shareChartRange]}`,
+          `/api/yahoo/chart?symbol=${encodeURIComponent(selectedShare.providerSymbol)}&range=${shareChartRange}&interval=${intervalByRange[shareChartRange]}`,
           { signal: controller.signal }
         );
         if (!response.ok) {
@@ -964,6 +966,56 @@ export default function TradeNexusIndia() {
 
   useEffect(() => {
     if (!selectedShare) {
+      setSelectedShareQuote(null);
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const requestIdentity = {
+      symbol: selectedShare.symbol,
+      providerSymbol: selectedShare.providerSymbol,
+      instrumentId: selectedShare.instrumentId,
+    };
+    const loadQuote = async () => {
+      setSelectedShareQuote({ ...requestIdentity, status: 'loading' });
+      try {
+        const response = await fetch(
+          `/api/yahoo/chart?symbol=${encodeURIComponent(selectedShare.providerSymbol)}&range=1d&interval=1m`,
+          { signal: controller.signal }
+        );
+        if (!response.ok) {
+          throw new Error(`Quote request failed (${response.status}).`);
+        }
+
+        const data = await response.json();
+        const quote = readYahooQuote(data, selectedShare);
+        if (controller.signal.aborted) return;
+        setSelectedShareQuote({
+          ...requestIdentity,
+          ...quote,
+          status: 'ready',
+        });
+        setMarketPrices((previous) => ({
+          ...previous,
+          [selectedShare.symbol]: quote.price,
+        }));
+      } catch (error) {
+        if (error.name !== 'AbortError' && !controller.signal.aborted) {
+          setSelectedShareQuote({
+            ...requestIdentity,
+            status: 'error',
+            error: error.message,
+          });
+        }
+      }
+    };
+
+    loadQuote();
+    return () => controller.abort();
+  }, [selectedShare]);
+
+  useEffect(() => {
+    if (!selectedShare) {
       setMarketCap(null);
       setMarketCapStatus('idle');
       return undefined;
@@ -976,7 +1028,7 @@ export default function TradeNexusIndia() {
       setMarketCapStatus('loading');
       try {
         const response = await fetch(
-          `/api/yahoo/fundamentals/${encodeURIComponent(selectedShare.symbol)}?type=trailingMarketCap&merge=false&period1=${currentTime - 2 * 365 * 24 * 60 * 60}&period2=${currentTime + 24 * 60 * 60}`,
+          `/api/yahoo/fundamentals?symbol=${encodeURIComponent(selectedShare.providerSymbol)}&type=trailingMarketCap&merge=false&period1=${currentTime - 2 * 365 * 24 * 60 * 60}&period2=${currentTime + 24 * 60 * 60}`,
           { signal: controller.signal }
         );
         if (!response.ok) {
@@ -1466,6 +1518,10 @@ export default function TradeNexusIndia() {
 
   const openTradeOrder = (side, stock, qty) => {
     if (!stock) return;
+    if (!Number.isFinite(Number(stock.price)) || Number(stock.price) <= 0) {
+      setTradeError('A current validated quote is unavailable. This order cannot be opened.');
+      return;
+    }
     if (side === 'SELL' && getAvailableSellQuantity(stock.symbol) < qty) {
       setTradeError('Not enough unreserved shares available.');
       return;
@@ -1492,6 +1548,11 @@ export default function TradeNexusIndia() {
     pendingOrderId = null,
   }) => {
     let executionPrice = Number(stock.price);
+    if (!Number.isFinite(executionPrice) || executionPrice <= 0) {
+      throw new Error('A current validated quote is unavailable. No order was placed.');
+    }
+    const identity = resolveIndianStockIdentity(stock);
+    const tradeSymbol = identity.symbol;
     let total = executionPrice * qty;
     let charges = calculateTradeCharges(side, total);
     let tradePnl = 0;
@@ -1503,7 +1564,7 @@ export default function TradeNexusIndia() {
     }
 
     if (side === 'SELL') {
-      const holding = holdings[stock.symbol];
+      const holding = holdings[tradeSymbol];
       if (!holding || getAvailableSellQuantity(stock.symbol, pendingOrderId) < qty) {
         throw new Error('Not enough unreserved shares available.');
       }
@@ -1521,7 +1582,12 @@ export default function TradeNexusIndia() {
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            stockName: stock.symbol,
+            stockName: identity.symbol,
+            symbol: identity.symbol,
+            exchange: identity.exchange,
+            isin: identity.isin,
+            instrumentId: identity.instrumentId,
+            providerSymbol: identity.providerSymbol,
             type: side,
             quantity: qty,
             price: executionPrice,
@@ -1534,7 +1600,7 @@ export default function TradeNexusIndia() {
           total = executionPrice * qty;
           charges = calculateTradeCharges(side, total);
           if (side === 'SELL') {
-            tradePnl = (executionPrice - holdings[stock.symbol].avgPrice) * qty;
+            tradePnl = (executionPrice - holdings[tradeSymbol].avgPrice) * qty;
           }
         }
       }
@@ -1578,11 +1644,11 @@ export default function TradeNexusIndia() {
       if (side === 'BUY') {
         setCash((value) => value - total - charges.totalCharges);
         setHoldings((previous) => {
-          const existing = previous[stock.symbol];
+          const existing = previous[tradeSymbol];
           if (!existing) {
             return {
               ...previous,
-              [stock.symbol]: { qty, avgPrice: executionPrice },
+              [tradeSymbol]: { qty, avgPrice: executionPrice },
             };
           }
           const newQty = existing.qty + qty;
@@ -1590,22 +1656,22 @@ export default function TradeNexusIndia() {
             (existing.qty * existing.avgPrice + qty * executionPrice) / newQty;
           return {
             ...previous,
-            [stock.symbol]: { qty: newQty, avgPrice },
+            [tradeSymbol]: { qty: newQty, avgPrice },
           };
         });
       } else {
         setCash((value) => value + total - charges.totalCharges);
         setHoldings((previous) => {
-          const remainingQuantity = previous[stock.symbol].qty - qty;
+          const remainingQuantity = previous[tradeSymbol].qty - qty;
           if (remainingQuantity === 0) {
             const updatedHoldings = { ...previous };
-            delete updatedHoldings[stock.symbol];
+            delete updatedHoldings[tradeSymbol];
             return updatedHoldings;
           }
           return {
             ...previous,
-            [stock.symbol]: {
-              ...previous[stock.symbol],
+            [tradeSymbol]: {
+              ...previous[tradeSymbol],
               qty: remainingQuantity,
             },
           };
@@ -1615,12 +1681,13 @@ export default function TradeNexusIndia() {
       setMarketPrices((previous) => ({
         ...previous,
         [stock.symbol]: executionPrice,
+        [tradeSymbol]: executionPrice,
       }));
 
       const order = {
         id: result.id,
         side,
-        symbol: stock.symbol,
+        symbol: tradeSymbol,
         qty,
         price: executionPrice,
         pnl: tradePnl,
@@ -2559,9 +2626,9 @@ export default function TradeNexusIndia() {
                 </button>
               </div>
 
-              {shareDetailsStatus === 'loading' && <p className="lookup-message">Loading quote and trading details…</p>}
+              {shareDetailsStatus === 'loading' && <p className="lookup-message">Loading company chart details…</p>}
               {shareDetailsStatus === 'error' && (
-                <p className="lookup-message lookup-error">Could not load quote details for this share. Please try again later.</p>
+                <p className="lookup-message lookup-error">Could not load the company chart details. The trading panel remains available when a validated quote is available.</p>
               )}
               {shareDetailsStatus === 'ready' && shareDetails && (() => {
                 const { meta } = shareDetails;
@@ -2815,15 +2882,19 @@ export default function TradeNexusIndia() {
                   : `${stocks.length} NSE/BSE ${stocks.length === 1 ? 'stock' : 'stocks'}`}
               </span>
             </div>
-            {selectedShare && shareDetailsStatus === 'ready' && shareDetails && (() => {
-              const { meta } = shareDetails;
-              const quotePrice = Number.isFinite(meta.regularMarketPrice)
-                ? meta.regularMarketPrice
-                : shareSeries[shareSeries.length - 1]?.price;
+            {selectedShare && (() => {
+              const quoteMatchesSelection =
+                selectedShareQuote?.symbol === selectedShare.symbol &&
+                selectedShareQuote?.providerSymbol === selectedShare.providerSymbol &&
+                selectedShareQuote?.instrumentId === selectedShare.instrumentId;
+              const quoteState = quoteMatchesSelection ? selectedShareQuote : null;
+              const meta = quoteState?.meta || {};
+              const quotePrice = quoteState?.price;
+              const quoteReady = quoteState?.status === 'ready';
               const qty = quantities[selectedShare.symbol] ?? 1;
               const holdingQuantity = getAvailableSellQuantity(selectedShare.symbol);
               const company = meta.longName || selectedShare.longname || selectedShare.shortname;
-              const stock = { symbol: selectedShare.symbol, company, price: quotePrice };
+              const stock = { ...selectedShare, company, price: quotePrice };
               const currency = meta.currency || 'INR';
               const priceChange = meta.regularMarketChange ?? meta.fulldayChange;
               const changePercent = meta.regularMarketChangePercent ?? meta.fulldayChangePercent;
@@ -2860,7 +2931,8 @@ export default function TradeNexusIndia() {
                       </div>
                       <div className="stock-company">{company}</div>
                       <div className="market-search-exchange">
-                        {meta.fullExchangeName || selectedShare.exchDisp || 'NSE/BSE'} · Live market lookup
+                        {selectedShare.exchange} · {selectedShare.symbol}
+                        {selectedShare.isin ? ` · ISIN ${selectedShare.isin}` : ''}
                       </div>
                     </div>
                     <div>
@@ -2872,6 +2944,15 @@ export default function TradeNexusIndia() {
                     </div>
                   </div>
 
+                  {(!quoteState || quoteState.status === 'loading') && (
+                    <p className="lookup-message" role="status">Validating the current quote… trading is disabled until it is available.</p>
+                  )}
+                  {quoteState?.status === 'error' && (
+                    <p className="lookup-message lookup-error" role="status">
+                      Live quote unavailable. Buy and Sell are disabled until a current, validated quote is available.
+                      {quoteState.error ? ` ${quoteState.error}` : ''}
+                    </p>
+                  )}
                   <div className="share-data-grid market-search-facts">
                     <div><span>Previous close</span><strong>{formatMarketValue(meta.previousClose)}</strong></div>
                     <div><span>Day range</span><strong>{formatMarketValue(meta.regularMarketDayLow)} – {formatMarketValue(meta.regularMarketDayHigh)}</strong></div>
@@ -2925,7 +3006,7 @@ export default function TradeNexusIndia() {
                       <button
                         type="button"
                         className="trade-button buy-button"
-                        disabled={!Number.isFinite(quotePrice) || quotePrice <= 0}
+                        disabled={!quoteReady || !Number.isFinite(quotePrice) || quotePrice <= 0}
                         onClick={() => openTradeOrder('BUY', stock, qty)}
                       >
                         ↗ Buy
@@ -2933,7 +3014,7 @@ export default function TradeNexusIndia() {
                       <button
                         type="button"
                         className="trade-button sell-button"
-                        disabled={!Number.isFinite(quotePrice) || quotePrice <= 0 || holdingQuantity < qty}
+                        disabled={!quoteReady || !Number.isFinite(quotePrice) || quotePrice <= 0 || holdingQuantity < qty}
                         onClick={() => openTradeOrder('SELL', stock, qty)}
                       >
                         ↘ Sell
@@ -2941,9 +3022,13 @@ export default function TradeNexusIndia() {
                     </div>
                   </div>}
                   <p className="market-stock-quote-time">
-                    Quote time: {meta.regularMarketTime ? new Date(meta.regularMarketTime * 1000).toLocaleString() : 'Not provided'}
+                    Quote time: {quoteReady && quoteState?.quoteTimestamp
+                      ? new Date(quoteState.quoteTimestamp * 1000).toLocaleString()
+                      : 'Not available'}
                   </p>
-                  <p className="share-data-disclaimer">Market quote may be delayed. This search card uses market data; watchlist prices remain simulated.</p>
+                  <p className="share-data-disclaimer">
+                    Price source: {quoteReady ? 'Yahoo Finance' : 'Unavailable'}. Orders are blocked when a current validated quote cannot be confirmed.
+                  </p>
                 </article>
               );
             })()}
